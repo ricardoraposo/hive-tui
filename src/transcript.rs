@@ -373,7 +373,7 @@ impl Transcript {
             "assistant" => {
                 let message = event.get("message").cloned().unwrap_or(Value::Null);
                 let id = message.get("id").and_then(Value::as_str).unwrap_or("");
-                if !id.is_empty() && id == self.live_id {
+                if id.is_empty() || id == self.live_id {
                     self.live.clear();
                 }
                 for part in message.get("content").and_then(Value::as_array).into_iter().flatten() {
@@ -571,6 +571,31 @@ mod tests {
         assert!(found[1].1.contains("browser_screenshot"), "{}", found[1].1);
         assert!(t.items.iter().any(|i| matches!(i, Item::Said { text, .. } if text == "(image)")));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clears_live_text_when_messages_have_no_id() {
+        let path = std::env::temp_dir().join(format!("hive-tui-noid-{}.ndjson", std::process::id()));
+        let mut file = File::create(&path).unwrap();
+        file.write_all(line(serde_json::json!({"type":"user","subtype":"say","message":{"content":[{"type":"text","text":"go"}]}})).as_bytes()).unwrap();
+        file.flush().unwrap();
+        let mut t = Transcript { path: path.clone(), ..Transcript::open("nobody-here") };
+        t.poll();
+        for text in ["first step", "second step"] {
+            file.write_all(line(serde_json::json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}})).as_bytes()).unwrap();
+            file.flush().unwrap();
+            t.poll();
+            assert_eq!(t.live, text);
+            file.write_all(line(serde_json::json!({"type":"assistant","message":{"id":null,"content":[{"type":"text","text":text}]}})).as_bytes()).unwrap();
+            file.write_all(line(serde_json::json!({"type":"assistant","message":{"id":null,"content":[{"type":"tool_use","name":"shell","input":{"command":"ls"}}]}})).as_bytes()).unwrap();
+            file.flush().unwrap();
+            t.poll();
+            assert!(t.live.is_empty());
+        }
+        let replies = t.items.iter().filter(|i| matches!(i, Item::Reply { .. })).count();
+        let tools = t.items.iter().filter(|i| matches!(i, Item::Tool { .. })).count();
+        assert_eq!((replies, tools), (2, 2));
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]
