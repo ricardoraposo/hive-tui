@@ -39,6 +39,20 @@ pub enum Item {
     Image { path: String, caption: String },
 }
 
+pub fn final_replies(items: &[Item]) -> std::collections::HashSet<usize> {
+    let mut finals = std::collections::HashSet::new();
+    let mut since_tool: Vec<usize> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            Item::Reply { .. } => since_tool.push(i),
+            Item::TurnEnd { .. } => finals.extend(since_tool.drain(..)),
+            Item::Tool { .. } | Item::Said { .. } | Item::Shell { .. } | Item::Asked { .. } => since_tool.clear(),
+            _ => {}
+        }
+    }
+    finals
+}
+
 pub struct Transcript {
     pub name: String,
     path: PathBuf,
@@ -571,6 +585,26 @@ mod tests {
         assert!(found[1].1.contains("browser_screenshot"), "{}", found[1].1);
         assert!(t.items.iter().any(|i| matches!(i, Item::Said { text, .. } if text == "(image)")));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn only_the_replies_after_the_last_tool_of_a_finished_turn_are_final() {
+        let reply = |t: &str| Item::Reply { text: t.into() };
+        let tool = || Item::Tool { name: "Bash".into(), detail: String::new() };
+        let items = vec![
+            Item::Said { from: None, text: "go".into(), cid: None },
+            reply("looking around"),
+            tool(),
+            reply("found it"),
+            Item::Image { path: "/tmp/a.png".into(), caption: String::new() },
+            reply("summary"),
+            Item::TurnEnd { ms: 1, error: false },
+            Item::Said { from: None, text: "again".into(), cid: None },
+            reply("still working"),
+        ];
+        let mut finals: Vec<usize> = final_replies(&items).into_iter().collect();
+        finals.sort();
+        assert_eq!(finals, vec![3, 5]);
     }
 
     #[test]

@@ -17,6 +17,7 @@ const SELECTED: Color = Color::Rgb(48, 52, 64);
 const NEEDS: Color = Color::Rgb(232, 98, 98);
 const WORKING: Color = Color::Rgb(242, 185, 68);
 const DONE: Color = Color::Rgb(152, 195, 121);
+const NARRATION: Color = Color::Rgb(132, 138, 150);
 
 fn glyph(seat: &Seat, tick: u64) -> Span<'static> {
     if seat.needs_you() {
@@ -436,7 +437,13 @@ fn transcript_lines(t: &Transcript, width: usize, room: u16, show_tools: bool, i
         }
         *count = 0;
     };
-    for item in &t.items {
+    let finals = crate::transcript::final_replies(&t.items);
+    let mut answer_open = false;
+    for (index, item) in t.items.iter().enumerate() {
+        let is_final = finals.contains(&index);
+        if !is_final && !matches!(item, Item::Image { .. }) {
+            answer_open = false;
+        }
         if !matches!(item, Item::Tool { .. }) {
             flush_tools(&mut out, &mut tools_in_row, &mut last_tool);
         }
@@ -455,9 +462,17 @@ fn transcript_lines(t: &Transcript, width: usize, room: u16, show_tools: bool, i
                 out.push(Line::styled(who, Style::default().fg(color).add_modifier(Modifier::BOLD)));
                 out.extend(render::markdown(text, width, "  ", Style::default().fg(Color::Rgb(200, 204, 212))));
             }
+            Item::Reply { text } if is_final => {
+                out.push(Line::from(""));
+                if !answer_open {
+                    out.push(Line::styled("▍ answer", Style::default().fg(DONE).add_modifier(Modifier::BOLD)));
+                    answer_open = true;
+                }
+                out.extend(render::markdown(text, width, "  ", Style::default()));
+            }
             Item::Reply { text } => {
                 out.push(Line::from(""));
-                out.extend(render::markdown(text, width, " ", Style::default()));
+                out.extend(render::markdown(text, width, " ", Style::default().fg(NARRATION)));
             }
             Item::Tool { name, detail } => {
                 if show_tools {
