@@ -80,6 +80,7 @@ pub enum Msg {
     Models(String, Result<Vec<crate::newchat::Model>, String>),
     BlockSize(usize),
     History(Result<Vec<crate::history::Entry>, String>),
+    Deep(String, std::collections::HashMap<String, String>),
     Context(String, usize, Option<f64>),
 }
 
@@ -340,6 +341,11 @@ impl App {
                     }
                 }
             }
+            Msg::Deep(asked, found) => {
+                if let Some(h) = self.history.as_mut() {
+                    h.got_deep(asked, found);
+                }
+            }
             Msg::Seats(Err(e)) => {
                 self.error = Some(e);
                 self.loaded = true;
@@ -380,6 +386,12 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        if let Some(asked) = self.history.as_mut().and_then(|h| h.deep_now()) {
+            self.spawn_fetch(move || {
+                let found = crate::history::deep(&asked);
+                Msg::Deep(asked, found)
+            });
+        }
         if self.toast.as_ref().is_some_and(|(_, _, at)| at.elapsed() > Duration::from_millis(1800)) {
             self.toast = None;
         }
@@ -780,14 +792,10 @@ impl App {
                 if h.query.is_empty() {
                     self.history = None;
                 } else {
-                    h.query.clear();
-                    h.cursor = 0;
+                    h.clear();
                 }
             }
-            KeyCode::Char('u') if ctrl => {
-                h.query.clear();
-                h.cursor = 0;
-            }
+            KeyCode::Char('u') if ctrl => h.clear(),
             KeyCode::Down | KeyCode::Tab => h.step(1),
             KeyCode::Up | KeyCode::BackTab => h.step(-1),
             KeyCode::Char('n') | KeyCode::Char('j') if ctrl => h.step(1),
@@ -2135,6 +2143,7 @@ impl App {
                 self.open_history();
                 if let Some(h) = self.history.as_mut() {
                     h.query = arg.clone();
+                    h.deep_due = Some(Instant::now());
                 }
             }
             "block" | "b" => match arg.parse::<usize>() {

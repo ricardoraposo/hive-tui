@@ -95,6 +95,8 @@ fn draw_history(f: &mut Frame, app: &App, area: Rect) {
         "reading the archives…".to_string()
     } else if h.query.trim().is_empty() {
         format!("{} chats", h.entries.len())
+    } else if h.deep_asking {
+        format!("{} of {} · looking inside the chats…", shown.len(), h.entries.len())
     } else {
         format!("{} of {}", shown.len(), h.entries.len())
     };
@@ -111,7 +113,7 @@ fn draw_history(f: &mut Frame, app: &App, area: Rect) {
                 Span::styled(" › ", Style::default().fg(ACCENT)),
                 Span::raw(h.query.clone()),
                 Span::styled("▏", Style::default().fg(ACCENT)),
-                if h.query.is_empty() { Span::styled("type to search titles, prompts, folders, models", Style::default().fg(DIM)) } else { Span::raw("") },
+                if h.query.is_empty() { Span::styled("search title, old title, chat name, prompt, folder or what was said in the chat…", Style::default().fg(DIM)) } else { Span::raw("") },
             ]),
             Line::from(""),
         ]),
@@ -129,12 +131,15 @@ fn draw_history(f: &mut Frame, app: &App, area: Rect) {
     } else if !h.loading && shown.is_empty() {
         lines.push(Line::styled(if h.entries.is_empty() { "  nothing in the archives yet" } else { "  nothing matches" }, Style::default().fg(DIM)));
     }
-    let per = 3usize;
-    let room = (body.height as usize).saturating_sub(lines.len()) / per;
-    let start = if room == 0 { h.cursor } else { h.cursor.saturating_sub(room.saturating_sub(1)) };
     let now = crate::history::now_ms();
+    let asked = h.query.trim();
+    let lit = |parts: Vec<(String, bool)>, base: Style| -> Vec<Span<'static>> {
+        parts.into_iter().map(|(t, on)| if on { Span::styled(t, base.fg(ACCENT).add_modifier(Modifier::BOLD)) } else { Span::styled(t, base) }).collect()
+    };
+    let mut rows: Vec<Vec<Line>> = Vec::new();
     if !h.reviving {
-        for (i, e) in shown.iter().enumerate().skip(start).take(room.max(1)) {
+        for (i, found) in shown.iter().enumerate() {
+            let e = found.entry;
             let on = i == h.cursor;
             let bg = if on { Style::default().bg(SELECTED) } else { Style::default() };
             let open = !e.seat.is_empty() && alive.contains(e.seat.as_str());
@@ -144,24 +149,47 @@ fn draw_history(f: &mut Frame, app: &App, area: Rect) {
             let title_room = width.saturating_sub(mark.width() + when.width() + badge.width() + 2);
             let title = render::clip(if e.title.trim().is_empty() { &e.id } else { &e.title }, title_room);
             let gap = width.saturating_sub(mark.width() + title.width() + badge.width() + when.width() + 1);
-            lines.push(Line::from(vec![
-                Span::styled(mark, bg.fg(ACCENT)),
-                Span::styled(title, bg.add_modifier(Modifier::BOLD)),
-                Span::styled(badge, bg.fg(DONE)),
-                Span::styled(" ".repeat(gap), bg),
-                Span::styled(format!("{when} "), bg.fg(DIM)),
-            ]));
-            let folder = e.cwd.rsplit('/').find(|p| !p.is_empty()).unwrap_or("");
+            let mut first = vec![Span::styled(mark, bg.fg(ACCENT))];
+            first.extend(lit(crate::search::marks(&title, asked), bg.add_modifier(Modifier::BOLD)));
+            first.extend([Span::styled(badge, bg.fg(DONE)), Span::styled(" ".repeat(gap), bg), Span::styled(format!("{when} "), bg.fg(DIM))]);
+            let mut row = vec![Line::from(first)];
+            let folder: Vec<&str> = e.cwd.split('/').filter(|p| !p.is_empty()).collect();
+            let folder = folder[folder.len().saturating_sub(2)..].join("/");
+            let seat = if !e.seat.is_empty() && e.seat != e.title { format!(" · {}", e.seat) } else { String::new() };
             let model = if e.model.is_empty() { String::new() } else { format!(" · {}", e.model) };
             let where_ = if e.where_ == "cloud" { " · cloud" } else { "" };
             let prompt: String = e.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-            let meta = format!("{}{model}{where_} · {folder}", e.agent);
+            let meta = format!("{}{model}{where_}{seat} · {folder}", e.agent);
             let meta = if prompt.is_empty() { meta } else { format!("{meta} · {prompt}") };
-            let meta = render::clip(&meta, width.saturating_sub(5));
-            let fill = width.saturating_sub(4 + meta.width());
-            lines.push(Line::from(vec![Span::styled("    ", bg), Span::styled(meta, bg.fg(DIM)), Span::styled(" ".repeat(fill), bg)]));
-            lines.push(Line::from(""));
+            let extra = match (&found.formerly, found.hit) {
+                (Some(was), _) => Some(format!("was called {was}")),
+                (None, Some(hit)) if !hit.is_empty() => Some(format!("› {}", crate::search::around(hit, asked, 24))),
+                _ => None,
+            };
+            for (text, style) in std::iter::once((meta, bg.fg(DIM))).chain(extra.map(|x| (x, bg.fg(NARRATION).add_modifier(Modifier::ITALIC)))) {
+                let text = render::clip(&text, width.saturating_sub(5));
+                let fill = width.saturating_sub(4 + text.width());
+                let mut spans = vec![Span::styled("    ", bg)];
+                spans.extend(lit(crate::search::marks(&text, asked), style));
+                spans.push(Span::styled(" ".repeat(fill), bg));
+                row.push(Line::from(spans));
+            }
+            row.push(Line::from(""));
+            rows.push(row);
         }
+    }
+    let room = (body.height as usize).saturating_sub(lines.len());
+    let mut start = h.cursor.min(rows.len().saturating_sub(1));
+    let mut used = rows.get(start).map_or(0, Vec::len);
+    while start > 0 && used + rows[start - 1].len() <= room {
+        start -= 1;
+        used += rows[start].len();
+    }
+    for row in rows.into_iter().skip(start) {
+        if lines.len() + row.len() > body.height as usize + 1 {
+            break;
+        }
+        lines.extend(row);
     }
     f.render_widget(Paragraph::new(lines), body);
     f.render_widget(

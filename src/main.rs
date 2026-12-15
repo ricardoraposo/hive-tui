@@ -13,6 +13,7 @@ mod places;
 mod leader;
 mod links;
 mod paste;
+mod search;
 mod seat;
 mod shell;
 mod transcript;
