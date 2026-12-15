@@ -764,6 +764,7 @@ impl App {
         }
         let (text, images) = crate::paste::finish(&text, &nc.images);
         let body = nc.body(&text, &images);
+        nc.picked().save();
         nc.sending = true;
         let target = nc.target.clone();
         let known = self.alive();

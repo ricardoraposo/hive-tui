@@ -24,6 +24,29 @@ pub enum Field {
     Prompt,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Last {
+    pub agent: String,
+    pub model: String,
+    pub effort: String,
+}
+
+fn last_file() -> std::path::PathBuf {
+    crate::paths::state_dir().join("tui-new-chat.json")
+}
+
+impl Last {
+    pub fn load() -> Option<Last> {
+        std::fs::read(last_file()).ok().and_then(|b| serde_json::from_slice(&b).ok())
+    }
+
+    pub fn save(&self) {
+        if let Ok(text) = serde_json::to_vec(self) {
+            let _ = std::fs::write(last_file(), text);
+        }
+    }
+}
+
 pub struct NewChat {
     pub agents: Result<Vec<Agent>, String>,
     pub agent: usize,
@@ -36,6 +59,7 @@ pub struct NewChat {
     pub target: String,
     pub block_number: usize,
     pub sending: bool,
+    pub last: Option<Last>,
 }
 
 impl NewChat {
@@ -52,6 +76,16 @@ impl NewChat {
             target,
             block_number,
             sending: false,
+            last: Last::load(),
+        }
+    }
+
+    pub fn picked(&self) -> Last {
+        let efforts = self.efforts();
+        Last {
+            agent: self.agent_id().unwrap_or_default(),
+            model: self.chosen_model().map(|m| m.value.clone()).unwrap_or_default(),
+            effort: if self.effort > 0 { efforts.get(self.effort).cloned().unwrap_or_default() } else { String::new() },
         }
     }
 
@@ -77,7 +111,13 @@ impl NewChat {
 
     pub fn set_agents(&mut self, agents: Result<Vec<Agent>, String>, prefer: &str) {
         if let Ok(list) = &agents {
-            self.agent = list.iter().position(|a| a.id == prefer).or_else(|| list.iter().position(|a| a.id == "claude")).unwrap_or(0);
+            let last = self.last.as_ref().map(|l| l.agent.clone()).unwrap_or_default();
+            self.agent = list
+                .iter()
+                .position(|a| !last.is_empty() && a.id == last)
+                .or_else(|| list.iter().position(|a| a.id == prefer))
+                .or_else(|| list.iter().position(|a| a.id == "claude"))
+                .unwrap_or(0);
         }
         self.agents = agents;
         self.model = 0;
@@ -86,11 +126,21 @@ impl NewChat {
 
     pub fn set_models(&mut self, agent: String, models: Result<Vec<Model>, String>) {
         let current = self.agent_id().as_deref() == Some(agent.as_str());
+        let last = self.last.clone().filter(|l| l.agent == agent);
         if current {
-            self.model = models.as_ref().ok().and_then(|m| m.iter().position(|x| x.is_default)).unwrap_or(0);
+            let list = models.as_ref().ok();
+            self.model = list
+                .and_then(|m| last.as_ref().and_then(|l| m.iter().position(|x| !l.model.is_empty() && x.value == l.model)))
+                .or_else(|| list.and_then(|m| m.iter().position(|x| x.is_default)))
+                .unwrap_or(0);
             self.effort = 0;
         }
         self.models.insert(agent, models);
+        if current {
+            if let Some(l) = last.filter(|l| !l.effort.is_empty()) {
+                self.effort = self.efforts().iter().position(|e| *e == l.effort).unwrap_or(0);
+            }
+        }
     }
 
     pub fn fields(&self) -> Vec<Field> {
@@ -239,6 +289,28 @@ mod tests {
         ]});
         c.set_models("claude".into(), models_of(&reply));
         c
+    }
+
+    #[test]
+    fn opens_with_the_last_provider_model_and_effort() {
+        let models = models_of(&serde_json::json!({"models": [
+            {"value":"default","label":"Default","isDefault":true,"efforts":[{"value":"low"},{"value":"high"}]},
+            {"value":"gemini-4-neon","label":"Gemini 4 Neon","efforts":[{"value":"low"},{"value":"xhigh"}]}
+        ]}));
+        let agents = Ok(vec![Agent { id: "claude".into(), label: "Claude".into() }, Agent { id: "antigravity".into(), label: "Antigravity".into() }]);
+        let mut nc = NewChat::new(String::new(), "b".into(), 1);
+        nc.last = Some(Last { agent: "antigravity".into(), model: "gemini-4-neon".into(), effort: "xhigh".into() });
+        nc.set_agents(agents.clone(), "claude");
+        assert_eq!(nc.agent_id().as_deref(), Some("antigravity"));
+        nc.set_models("antigravity".into(), models.clone());
+        assert_eq!(nc.chosen_model().unwrap().value, "gemini-4-neon");
+        assert_eq!(nc.picked(), Last { agent: "antigravity".into(), model: "gemini-4-neon".into(), effort: "xhigh".into() });
+        let mut fresh = NewChat::new(String::new(), "b".into(), 1);
+        fresh.last = None;
+        fresh.set_agents(agents, "claude");
+        fresh.set_models("claude".into(), models);
+        assert_eq!(fresh.agent_id().as_deref(), Some("claude"));
+        assert!(fresh.chosen_model().unwrap().is_default);
     }
 
     #[test]
