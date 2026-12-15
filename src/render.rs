@@ -161,8 +161,20 @@ fn list_marker(line: &str) -> Option<(String, &str)> {
 pub fn markdown(text: &str, width: usize, indent: &str, base: Style) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     let mut in_code = false;
-    for raw in text.lines() {
-        let line = raw.trim_end();
+    let all: Vec<&str> = text.lines().collect();
+    let mut at = 0;
+    while at < all.len() {
+        let line = all[at].trim_end();
+        at += 1;
+        if !in_code && line.trim_start().starts_with('|') {
+            let mut rows = vec![line.trim()];
+            while at < all.len() && all[at].trim_start().starts_with('|') {
+                rows.push(all[at].trim());
+                at += 1;
+            }
+            out.extend(table(&rows, width, indent, base));
+            continue;
+        }
         if line.trim_start().starts_with("```") {
             in_code = !in_code;
             continue;
@@ -198,10 +210,6 @@ pub fn markdown(text: &str, width: usize, indent: &str, base: Style) -> Vec<Line
             out.extend(wrap(inline(rest, style), width, bar.clone(), bar));
             continue;
         }
-        if trimmed.starts_with('|') {
-            out.extend(wrap(vec![(line.to_string(), base)], width, Span::raw(indent.to_string()), Span::raw(indent.to_string())));
-            continue;
-        }
         if let Some((marker, rest)) = list_marker(line) {
             let hang = " ".repeat(marker.width());
             out.extend(wrap(
@@ -216,6 +224,184 @@ pub fn markdown(text: &str, width: usize, indent: &str, base: Style) -> Vec<Line
     }
     while out.last().is_some_and(|l| l.width() == 0) {
         out.pop();
+    }
+    out
+}
+
+fn cells(row: &str) -> Vec<String> {
+    let inner = row.strip_prefix('|').unwrap_or(row);
+    let inner = inner.strip_suffix('|').filter(|r| !r.ends_with('\\')).unwrap_or(inner);
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut code = false;
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if chars.peek() == Some(&'|') => {
+                current.push('|');
+                chars.next();
+            }
+            '`' => {
+                code = !code;
+                current.push(ch);
+            }
+            '|' if !code => out.push(std::mem::take(&mut current).trim().to_string()),
+            _ => current.push(ch),
+        }
+    }
+    out.push(current.trim().to_string());
+    out
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+fn alignments(row: &[String]) -> Option<Vec<Align>> {
+    let mut out = Vec::new();
+    for cell in row {
+        let core = cell.trim_start_matches(':').trim_end_matches(':');
+        if core.is_empty() || !core.chars().all(|c| c == '-') {
+            return None;
+        }
+        out.push(match (cell.starts_with(':'), cell.ends_with(':')) {
+            (true, true) => Align::Center,
+            (false, true) => Align::Right,
+            _ => Align::Left,
+        });
+    }
+    Some(out)
+}
+
+fn plain_width(segments: &[(String, Style)]) -> usize {
+    segments.iter().map(|(t, _)| t.width()).sum()
+}
+
+fn fit(natural: &[usize], room: usize) -> Vec<usize> {
+    if natural.iter().sum::<usize>() <= room {
+        return natural.to_vec();
+    }
+    let mut widths = vec![0; natural.len()];
+    let mut order: Vec<usize> = (0..natural.len()).collect();
+    order.sort_by_key(|&i| natural[i]);
+    let mut left = room;
+    for (done, &i) in order.iter().enumerate() {
+        let share = left / (natural.len() - done);
+        widths[i] = natural[i].min(share);
+        left -= widths[i];
+    }
+    let mut spare = left;
+    for &i in order.iter().rev() {
+        if spare == 0 {
+            break;
+        }
+        let more = natural[i].saturating_sub(widths[i]).min(spare);
+        widths[i] += more;
+        spare -= more;
+    }
+    widths
+}
+
+fn table(rows: &[&str], width: usize, indent: &str, base: Style) -> Vec<Line<'static>> {
+    let border = Style::default().fg(DIM);
+    let mut grid: Vec<Vec<String>> = rows.iter().map(|r| cells(r)).collect();
+    let mut aligns = Vec::new();
+    let mut header = None;
+    if grid.len() >= 2 {
+        if let Some(a) = alignments(&grid[1]) {
+            aligns = a;
+            grid.remove(1);
+            header = Some(grid.remove(0));
+        }
+    }
+    let columns = header.iter().chain(grid.iter()).map(Vec::len).max().unwrap_or(0);
+    if columns == 0 {
+        return Vec::new();
+    }
+    aligns.resize(columns, Align::Left);
+    let head_style = base.add_modifier(Modifier::BOLD);
+    let parse = |row: &Vec<String>, style: Style| -> Vec<Vec<(String, Style)>> {
+        (0..columns).map(|c| inline(row.get(c).map(String::as_str).unwrap_or(""), style)).collect()
+    };
+    let head = header.as_ref().map(|h| parse(h, head_style));
+    let body: Vec<Vec<Vec<(String, Style)>>> = grid.iter().map(|r| parse(r, base)).collect();
+    let natural: Vec<usize> = (0..columns)
+        .map(|c| head.iter().chain(body.iter()).map(|r| plain_width(&r[c])).max().unwrap_or(0).max(1))
+        .collect();
+    let room = width.saturating_sub(indent.width() + 3 * columns + 1);
+    let widths = fit(&natural, room);
+    if widths.iter().zip(&natural).any(|(&w, &n)| w < n.min(8)) {
+        return stacked(head.as_ref(), &body, width, indent, base);
+    }
+    let rule = |left: &str, mid: &str, right: &str| -> Line<'static> {
+        let parts: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
+        Line::styled(format!("{indent}{left}{}{right}", parts.join(mid)), border)
+    };
+    let render_row = |row: &Vec<Vec<(String, Style)>>| -> Vec<Line<'static>> {
+        let wrapped: Vec<Vec<Line<'static>>> = row
+            .iter()
+            .zip(&widths)
+            .map(|(seg, &w)| if seg.is_empty() { vec![Line::from("")] } else { wrap(seg.clone(), w, Span::raw(""), Span::raw("")) })
+            .collect();
+        let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+        (0..height)
+            .map(|k| {
+                let mut spans = vec![Span::raw(indent.to_string()), Span::styled("│", border)];
+                for (c, lines) in wrapped.iter().enumerate() {
+                    let cell = lines.get(k).cloned().unwrap_or_default();
+                    let gap = widths[c].saturating_sub(cell.width());
+                    let (before, after) = match aligns[c] {
+                        Align::Left => (0, gap),
+                        Align::Right => (gap, 0),
+                        Align::Center => (gap / 2, gap - gap / 2),
+                    };
+                    spans.push(Span::raw(" ".repeat(before + 1)));
+                    spans.extend(cell.spans);
+                    spans.push(Span::raw(" ".repeat(after + 1)));
+                    spans.push(Span::styled("│", border));
+                }
+                Line::from(spans)
+            })
+            .collect()
+    };
+    let rendered: Vec<Vec<Line<'static>>> = body.iter().map(|r| render_row(r)).collect();
+    let tall = rendered.iter().any(|r| r.len() > 1);
+    let mut out = vec![rule("┌", "┬", "┐")];
+    if let Some(h) = &head {
+        out.extend(render_row(h));
+        out.push(rule("├", "┼", "┤"));
+    }
+    for (i, lines) in rendered.into_iter().enumerate() {
+        if tall && i > 0 {
+            out.push(rule("├", "┼", "┤"));
+        }
+        out.extend(lines);
+    }
+    out.push(rule("└", "┴", "┘"));
+    out
+}
+
+fn stacked(head: Option<&Vec<Vec<(String, Style)>>>, body: &[Vec<Vec<(String, Style)>>], width: usize, indent: &str, base: Style) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    for (i, row) in body.iter().enumerate() {
+        if i > 0 {
+            out.push(Line::from(""));
+        }
+        for (c, seg) in row.iter().enumerate() {
+            let mut parts = Vec::new();
+            if let Some(h) = head {
+                let label: String = h[c].iter().map(|(t, _)| t.as_str()).collect();
+                if !label.is_empty() {
+                    parts.push((format!("{label}: "), base.fg(DIM)));
+                }
+            }
+            parts.extend(seg.iter().cloned());
+            let marker = if c == 0 { "• " } else { "  " };
+            out.extend(wrap(parts, width, Span::styled(format!("{indent}{marker}"), Style::default().fg(DIM)), Span::raw(format!("{indent}  "))));
+        }
     }
     out
 }
@@ -257,6 +443,35 @@ mod tests {
         let lines = markdown("see [#1581 no dev-workspaces](https://github.com/x/y/pull/1581) now", 80, "", Style::default());
         let flat: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(flat, "see #1581 no dev-workspaces now");
+    }
+
+    fn flat(line: &Line) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn draws_tables_as_boxes() {
+        let text = "before\n| Campo | `a` |\n|---|--:|\n| id | **42** |\n| a \\| b | `x|y` |\nafter";
+        let lines: Vec<String> = markdown(text, 60, "", Style::default()).iter().map(flat).collect();
+        assert_eq!(lines[1], "┌───────┬─────┐");
+        assert_eq!(lines[2], "│ Campo │   a │");
+        assert_eq!(lines[3], "├───────┼─────┤");
+        assert_eq!(lines[4], "│ id    │  42 │");
+        assert_eq!(lines[5], "│ a | b │ x|y │");
+        assert_eq!(lines[6], "└───────┴─────┘");
+        assert_eq!(lines[7], "after");
+    }
+
+    #[test]
+    fn wide_tables_wrap_inside_the_pane() {
+        let text = "| Campo | dragao | trilogia |\n|---|---|---|\n| books.id | **42.138** (entrou na fila antes de travar) | **299.534** (nunca chegou na fila) |\n| pages | NULL | 376 |";
+        for width in [50usize, 70, 90] {
+            for l in markdown(text, width, " ", Style::default()) {
+                assert!(l.width() <= width, "width {} > {width}: {}", l.width(), flat(&l));
+            }
+        }
+        let narrow: Vec<String> = markdown(text, 24, "", Style::default()).iter().map(flat).collect();
+        assert!(narrow.iter().any(|l| l.starts_with("• Campo: books.id")), "{narrow:?}");
     }
 
     #[test]
