@@ -41,12 +41,37 @@ fn inline(text: &str, base: Style) -> Vec<(String, Style)> {
                             out.push((std::mem::take(&mut current), style_of(bold, code)));
                         }
                         let label: String = chars[i + 1..close].iter().collect();
-                        out.push((label, style_of(bold, code).fg(HEADING).add_modifier(Modifier::UNDERLINED)));
+                        let url: String = chars[close + 2..end].iter().collect();
+                        let label = if label.trim().is_empty() { url.clone() } else { label };
+                        crate::links::remember(&label, &url);
+                        out.push((label, crate::links::style(style_of(bold, code))));
                         i = end + 1;
                         continue;
                     }
                 }
             }
+        }
+        if chars[i] == '<' {
+            if let Some(end) = crate::links::bare_url(&chars, i + 1).filter(|&e| chars.get(e) == Some(&'>')) {
+                if !current.is_empty() {
+                    out.push((std::mem::take(&mut current), style_of(bold, code)));
+                }
+                let url: String = chars[i + 1..end].iter().collect();
+                crate::links::remember(&url, &url);
+                out.push((url, crate::links::style(style_of(bold, code))));
+                i = end + 1;
+                continue;
+            }
+        }
+        if let Some(end) = crate::links::bare_url(&chars, i) {
+            if !current.is_empty() {
+                out.push((std::mem::take(&mut current), style_of(bold, code)));
+            }
+            let url: String = chars[i..end].iter().collect();
+            crate::links::remember(&url, &url);
+            out.push((url, crate::links::style(style_of(bold, code))));
+            i = end;
+            continue;
         }
         if chars[i] == '`' {
             if !current.is_empty() {

@@ -10,6 +10,7 @@ mod select;
 mod newchat;
 mod places;
 mod leader;
+mod links;
 mod paste;
 mod seat;
 mod shell;
@@ -114,6 +115,9 @@ fn main() {
             }
             app.on_tick();
             terminal.draw(|f| ui::draw(f, &mut app))?;
+            if std::mem::take(&mut app.links_dirty) {
+                let _ = links::emit(&mut stdout(), &app.links);
+            }
             if event::poll(Duration::from_millis(100))? {
                 loop {
                     let got = event::read()?;

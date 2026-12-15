@@ -131,6 +131,10 @@ pub struct App {
     pub viewer: Option<Viewer>,
     pub cleared_at: Option<Instant>,
     pub rail_hits: Vec<(ratatui::layout::Rect, String)>,
+    pub links: Vec<crate::links::Link>,
+    pub links_print: u64,
+    pub links_dirty: bool,
+    pub pressed_link: Option<String>,
     pub depth: HashMap<String, usize>,
     pub settled_open: std::collections::HashSet<String>,
     pub awaiting: Option<(std::collections::HashSet<String>, String, Instant, String)>,
@@ -212,6 +216,10 @@ impl App {
             viewer: None,
             cleared_at: None,
             rail_hits: Vec::new(),
+            links: Vec::new(),
+            links_print: 0,
+            links_dirty: false,
+            pressed_link: None,
             depth: HashMap::new(),
             settled_open: std::collections::HashSet::new(),
             awaiting: None,
@@ -1194,6 +1202,7 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.selection = None;
+                self.pressed_link = self.links.iter().find(|l| at(&l.area)).map(|l| l.url.clone());
                 if self.viewer.is_some() {
                     self.viewer = None;
                     return;
@@ -1259,6 +1268,9 @@ impl App {
                 sel.dragging = false;
                 if sel.anchor == sel.head {
                     self.selection = None;
+                    if let Some(url) = self.pressed_link.take() {
+                        self.open_link(&url);
+                    }
                     return;
                 }
                 self.selection = Some(sel.clone());
@@ -1292,6 +1304,25 @@ impl App {
             return self.open_outside(&paths[at]);
         }
         self.viewer = Some(Viewer { paths, at });
+    }
+
+    fn open_link(&mut self, url: &str) {
+        let remote = std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some();
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let opened = !remote
+            && std::process::Command::new(opener)
+                .arg(url)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok();
+        if opened {
+            self.toast = Some(("opening link".into(), crate::render::clip(url, 60), Instant::now()));
+        } else {
+            let how = crate::select::copy(url);
+            self.toast = Some(("link copied to clipboard".into(), format!("{} · {how}", crate::render::clip(url, 50)), Instant::now()));
+        }
     }
 
     fn open_outside(&mut self, path: &str) {

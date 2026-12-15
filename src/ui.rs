@@ -71,6 +71,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if let Some((title, detail)) = app.toast.as_ref().map(|(t, d, _)| (t.clone(), d.clone())) {
         draw_toast(f, &title, &detail, area);
     }
+    let print = crate::links::fingerprint(f.buffer_mut());
+    if print != app.links_print {
+        app.links_print = print;
+        let bodies: Vec<Rect> = app.views.values().map(|v| v.body).collect();
+        app.links = crate::links::scan(f.buffer_mut(), &bodies);
+        app.links_dirty = true;
+    }
 }
 
 fn draw_viewer(f: &mut Frame, app: &mut App, area: Rect) {
