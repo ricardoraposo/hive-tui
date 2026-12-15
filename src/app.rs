@@ -80,6 +80,10 @@ pub enum Msg {
     Models(String, Result<Vec<crate::newchat::Model>, String>),
     BlockSize(usize),
     History(Result<Vec<crate::history::Entry>, String>),
+    McpList(String, Result<Vec<crate::mcp::Server>, String>),
+    McpLogin(String, Result<serde_json::Value, String>),
+    McpRedirect(String, Result<(), String>),
+    McpBack(String, String, bool, Option<Vec<crate::mcp::Server>>),
     Deep(String, std::collections::HashMap<String, String>),
     Context(String, usize, Option<f64>),
 }
@@ -142,6 +146,7 @@ pub struct App {
     pub links_dirty: bool,
     pub pressed_link: Option<String>,
     pub history: Option<crate::history::History>,
+    pub mcp: Option<crate::mcp::Panel>,
     pub context: HashMap<String, ContextUse>,
     pub context_asking: std::collections::HashSet<String>,
     pub depth: HashMap<String, usize>,
@@ -230,6 +235,7 @@ impl App {
             links_dirty: false,
             pressed_link: None,
             history: None,
+            mcp: None,
             context: HashMap::new(),
             context_asking: std::collections::HashSet::new(),
             depth: HashMap::new(),
@@ -336,6 +342,37 @@ impl App {
                     }
                 }
             }
+            Msg::McpList(seat, found) => {
+                if let Some(p) = self.mcp.as_mut().filter(|p| p.seat == seat) {
+                    p.loading = false;
+                    match found {
+                        Ok(list) => {
+                            p.servers = list;
+                            p.cursor = p.cursor.min(p.servers.len().saturating_sub(1));
+                        }
+                        Err(e) => p.note = Some((e, true)),
+                    }
+                }
+            }
+            Msg::McpLogin(server, job) => self.on_mcp_login(server, job),
+            Msg::McpRedirect(server, done) => {
+                if let Some(l) = self.mcp.as_mut().and_then(|p| p.login.as_mut()).filter(|l| l.server == server) {
+                    l.sending = false;
+                    match done {
+                        Ok(()) => l.said = "finishing the login…".into(),
+                        Err(e) => l.said = format!("the url did not go through: {e}"),
+                    }
+                }
+            }
+            Msg::McpBack(seat, said, bad, list) => {
+                if let Some(p) = self.mcp.as_mut().filter(|p| p.seat == seat) {
+                    p.login = None;
+                    p.note = Some((said, bad));
+                    if let Some(list) = list {
+                        p.servers = list;
+                    }
+                }
+            }
             Msg::Deep(asked, found) => {
                 if let Some(h) = self.history.as_mut() {
                     h.got_deep(asked, found);
@@ -381,6 +418,7 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        self.tick_mcp();
         if let Some(asked) = self.history.as_mut().and_then(|h| h.deep_now()) {
             self.spawn_fetch(move || {
                 let found = crate::history::deep(&asked);
@@ -766,6 +804,163 @@ impl App {
         crate::places::target_for(&blocks, &self.alive(), from, self.block_size).0
     }
 
+    fn open_mcp(&mut self) {
+        let Some(name) = self.selected.clone() else { return self.say("no chat in focus", true) };
+        let place = self.seat(&name).map(|s| s.place.clone()).unwrap_or_default();
+        self.help = false;
+        self.leader = None;
+        self.view = View::Chats;
+        self.mcp = Some(crate::mcp::Panel::new(&name, &place));
+        self.load_mcp();
+    }
+
+    fn load_mcp(&mut self) {
+        let Some(p) = self.mcp.as_mut() else { return };
+        p.loading = true;
+        let (seat, place) = (p.seat.clone(), p.place.clone());
+        self.spawn_fetch(move || {
+            let found = crate::mcp::list(&seat, &place);
+            Msg::McpList(seat, found)
+        });
+    }
+
+    fn key_mcp(&mut self, key: KeyEvent, ctrl: bool) {
+        let Some(p) = self.mcp.as_mut() else { return };
+        if let Some(l) = p.login.as_mut() {
+            match key.code {
+                KeyCode::Esc => {
+                    p.login = None;
+                    p.note = Some(("login left behind; enter starts it again".into(), false));
+                }
+                KeyCode::Enter if !l.redirect.trim().is_empty() && !l.sending => {
+                    l.sending = true;
+                    l.said = "sending the url…".into();
+                    let (seat, server, url) = (p.seat.clone(), l.server.clone(), l.redirect.trim().to_string());
+                    self.spawn_fetch(move || {
+                        let done = crate::mcp::redirect(&seat, &server, &url);
+                        Msg::McpRedirect(server, done)
+                    });
+                }
+                KeyCode::Char('o') if l.redirect.is_empty() && !l.url.is_empty() => {
+                    let url = l.url.clone();
+                    self.open_link(&url);
+                }
+                KeyCode::Backspace => {
+                    l.redirect.pop();
+                }
+                KeyCode::Char('u') if ctrl => l.redirect.clear(),
+                KeyCode::Char(c) if !ctrl => l.redirect.push(c),
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.mcp = None,
+            KeyCode::Char('c') if ctrl => self.mcp = None,
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => p.step(1),
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => p.step(-1),
+            KeyCode::Char('n') if ctrl => p.step(1),
+            KeyCode::Char('p') if ctrl => p.step(-1),
+            KeyCode::Char('r') if ctrl => {
+                p.note = None;
+                self.load_mcp();
+            }
+            KeyCode::Char('r') => {
+                let Some(server) = p.current().map(|s| s.name.clone()) else { return };
+                p.note = Some((format!("reconnecting {server}…"), false));
+                let (seat, place) = (p.seat.clone(), p.place.clone());
+                self.spawn_fetch(move || {
+                    let (said, bad, list) = crate::mcp::reconnect(&seat, &place, &server);
+                    Msg::McpBack(seat, said, bad, list)
+                });
+            }
+            KeyCode::Enter | KeyCode::Char('a') => {
+                let Some(server) = p.current().cloned() else { return };
+                if server.status != "needs-auth" && key.code == KeyCode::Enter {
+                    p.note = Some((format!("{} is {} · r reconnects it", server.name, crate::mcp::status_words(&server.status)), false));
+                    return;
+                }
+                p.note = None;
+                p.login = Some(crate::mcp::Login::new(&server.name));
+                let (seat, place, name) = (p.seat.clone(), p.place.clone(), server.name.clone());
+                self.spawn_fetch(move || {
+                    let job = crate::mcp::start(&seat, &name, &place);
+                    Msg::McpLogin(name, job)
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn tick_mcp(&mut self) {
+        let Some(p) = self.mcp.as_mut() else { return };
+        let Some(l) = p.login.as_mut() else { return };
+        if l.started.elapsed() > crate::mcp::LOGIN_WAIT {
+            let server = l.server.clone();
+            p.login = None;
+            p.note = Some((format!("the login to {server} timed out"), true));
+            return;
+        }
+        if l.asked.is_none() || !l.due() {
+            return;
+        }
+        l.polling = true;
+        l.asked = Some(Instant::now());
+        let (seat, server) = (p.seat.clone(), l.server.clone());
+        self.spawn_fetch(move || {
+            let job = crate::mcp::poll(&seat, &server);
+            Msg::McpLogin(server, job)
+        });
+    }
+
+    fn on_mcp_login(&mut self, server: String, job: Result<serde_json::Value, String>) {
+        let Some(p) = self.mcp.as_mut() else { return };
+        let Some(l) = p.login.as_mut().filter(|l| l.server == server) else { return };
+        l.polling = false;
+        if l.asked.is_none() {
+            l.asked = Some(Instant::now());
+        }
+        let job = match job {
+            Ok(job) => job,
+            Err(e) => {
+                p.login = None;
+                p.note = Some((format!("the login did not start: {e}"), true));
+                return;
+            }
+        };
+        let text = |k: &str| job.get(k).and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+        let url = text("url");
+        let mut open = None;
+        if !url.is_empty() && l.url.is_empty() {
+            l.url = url.clone();
+            l.said = "finish the login in the browser".into();
+            if !l.opened {
+                l.opened = true;
+                open = Some(url);
+            }
+        }
+        match text("state").as_str() {
+            "done" => {
+                l.said = "reconnecting…".into();
+                l.sending = true;
+                let (seat, place) = (p.seat.clone(), p.place.clone());
+                self.spawn_fetch(move || {
+                    let (said, bad, list) = crate::mcp::reconnect(&seat, &place, &server);
+                    Msg::McpBack(seat, said, bad, list)
+                });
+            }
+            "failed" => {
+                let why = text("error");
+                p.login = None;
+                p.note = Some((if why.is_empty() { "the login did not go through".into() } else { why }, true));
+            }
+            _ => {}
+        }
+        if let Some(url) = open {
+            self.open_link(&url);
+        }
+    }
+
     fn open_history(&mut self) {
         self.help = false;
         self.leader = None;
@@ -1123,6 +1318,9 @@ impl App {
             return;
         }
         if let Some((cmd, arg)) = commands::native_of(&text) {
+            if cmd == "mcp" {
+                return self.open_mcp();
+            }
             let (n, p, agent) = (name.clone(), place.clone(), seat.agent.clone());
             self.launch(&name, format!("/{cmd}"), Some(text), move || commands::run(&n, &p, &agent, &cmd, &arg));
         }
@@ -1319,6 +1517,11 @@ impl App {
             return Vec::new();
         }
         hits
+    }
+
+    fn typed_whole_command(&self) -> bool {
+        let typed = self.draft().trim().trim_start_matches('/').to_lowercase();
+        self.suggestions().iter().any(|(n, _)| n.to_lowercase() == typed)
     }
 
     fn complete(&mut self) -> bool {
@@ -1733,6 +1936,10 @@ impl App {
     }
 
     pub fn on_paste(&mut self, text: String) {
+        if let Some(l) = self.mcp.as_mut().and_then(|p| p.login.as_mut()) {
+            l.redirect.push_str(text.trim());
+            return;
+        }
         if self.focus == Focus::NewChat {
             if let Some(files) = crate::paste::image_paths(&text) {
                 return self.attach_to_new_chat(Some(files));
@@ -1793,6 +2000,9 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if self.history.is_some() {
             return self.key_history(key, ctrl);
+        }
+        if self.mcp.is_some() {
+            return self.key_mcp(key, ctrl);
         }
         let in_list = matches!(self.focus, Focus::NewChat | Focus::Pick | Focus::Answer | Focus::Queue);
         let (key, ctrl) = match key.code {
@@ -2014,7 +2224,7 @@ impl App {
                     d.push('\n');
                 }
             }
-            KeyCode::Enter if !self.suggestions().is_empty() => {
+            KeyCode::Enter if !self.suggestions().is_empty() && !self.typed_whole_command() => {
                 self.complete();
             }
             KeyCode::Enter => self.send(),
@@ -2316,6 +2526,7 @@ impl App {
                 }
             }
             "help" | "h" => self.help = true,
+            "mcp" => self.open_mcp(),
             other if commands::NATIVE.iter().any(|(n, _)| *n == other) => {
                 let Some(name) = self.selected.clone() else { return self.say("no chat in focus", true) };
                 let seat = self.seat(&name).cloned().unwrap_or_default();

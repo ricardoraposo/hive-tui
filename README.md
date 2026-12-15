@@ -161,7 +161,8 @@ They work as in the app.
 | `/model`, `/effort`, `/account` | without a value, a list to pick from; with one, switches at once (`/model sonnet`) |
 | `/compact [focus]` | compacts the conversation |
 | `/fresh` | starts a fresh conversation in the chat |
-| `/context`, `/mcp`, `/agents` | shows it in the chat |
+| `/context`, `/agents` | shows it in the chat |
+| `/mcp` | opens a panel with every MCP server, its state and its tools. `enter` signs in to one that needs authorization (the login page opens in the browser; paste the url it lands on if it does not close by itself), `r` reconnects one, `ctrl+r` reads them again |
 | `/config key=value` | changes a setting; `/config` alone lists them |
 | `/<skill or command>` | goes to the chat, like any message |
 | `!cmd` | runs in the chat's folder; the output stays in the chat |

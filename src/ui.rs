@@ -72,16 +72,106 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.history.is_some() {
         draw_history(f, app, area);
     }
+    let mcp_area = app.mcp.as_ref().map(|p| draw_mcp(f, app, p, area));
     if let Some((title, detail)) = app.toast.as_ref().map(|(t, d, _)| (t.clone(), d.clone())) {
         draw_toast(f, &title, &detail, area);
     }
     let print = crate::links::fingerprint(f.buffer_mut());
     if print != app.links_print {
         app.links_print = print;
-        let bodies: Vec<Rect> = app.views.values().map(|v| v.body).collect();
+        let mut bodies: Vec<Rect> = app.views.values().map(|v| v.body).collect();
+        bodies.extend(mcp_area);
         app.links = crate::links::scan(f.buffer_mut(), &bodies);
         app.links_dirty = true;
     }
+}
+
+fn draw_mcp(f: &mut Frame, app: &App, p: &crate::mcp::Panel, area: Rect) -> Rect {
+    let width = area.width.saturating_sub(4).min(96).max(30);
+    let label = app.seat(&p.seat).map(|s| s.label().to_string()).unwrap_or_else(|| p.seat.clone());
+    let w = width.saturating_sub(4) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    if p.loading && p.servers.is_empty() {
+        lines.push(Line::styled(format!(" {} reading the servers…", SPINNER[(app.tick as usize) % SPINNER.len()]), Style::default().fg(WORKING)));
+    } else if p.servers.is_empty() {
+        lines.push(Line::styled(" this chat has no MCP servers", Style::default().fg(DIM)));
+    }
+    for (i, s) in p.servers.iter().enumerate() {
+        let here = i == p.cursor && p.login.is_none();
+        let bg = if here { Style::default().bg(SELECTED) } else { Style::default() };
+        let dot = match s.status.as_str() {
+            "connected" => DONE,
+            "needs-auth" => WORKING,
+            "failed" => NEEDS,
+            _ => DIM,
+        };
+        let tools = if s.tools > 0 { format!(" · {} tools", s.tools) } else { String::new() };
+        let state = format!("{}{tools}", crate::mcp::status_words(&s.status));
+        let name = render::clip(&s.name, w.saturating_sub(state.width() + 6));
+        let gap = w.saturating_sub(4 + name.width() + state.width());
+        lines.push(Line::from(vec![
+            Span::styled(if here { "▌ " } else { "  " }, bg.fg(ACCENT)),
+            Span::styled("● ", bg.fg(dot)),
+            Span::styled(name, bg.add_modifier(Modifier::BOLD)),
+            Span::styled(" ".repeat(gap), bg),
+            Span::styled(state, bg.fg(if s.status == "connected" { DIM } else { dot })),
+        ]));
+        if !s.error.is_empty() {
+            lines.push(Line::styled(format!("    {}", render::clip(&s.error, w.saturating_sub(4))), Style::default().fg(NARRATION)));
+        }
+        if here && s.status == "needs-auth" {
+            lines.push(Line::styled("    enter signs in", Style::default().fg(WORKING)));
+        }
+    }
+    if let Some((said, bad)) = &p.note {
+        lines.push(Line::from(""));
+        lines.extend(render::wrap(vec![(said.clone(), Style::default().fg(if *bad { NEEDS } else { DONE }))], w, Span::raw(" "), Span::raw(" ")));
+    }
+    let mut cursor_at = None;
+    if let Some(l) = &p.login {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {} ", SPINNER[(app.tick as usize) % SPINNER.len()]), Style::default().fg(WORKING)),
+            Span::styled(format!("{} · ", l.server), Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(l.said.clone(), Style::default().fg(WORKING)),
+        ]));
+        if !l.url.is_empty() {
+            crate::links::remember(&l.url, &l.url);
+            lines.extend(render::wrap(vec![(l.url.clone(), crate::links::style(Style::default()))], w, Span::raw(" "), Span::raw(" ")));
+            lines.push(Line::from(""));
+            lines.push(Line::styled(" the page did not close by itself? paste the url it landed on (even a broken localhost one):", Style::default().fg(DIM)));
+            cursor_at = Some(lines.len());
+            lines.push(Line::from(vec![
+                Span::styled(" › ", Style::default().fg(ACCENT)),
+                Span::raw(render::clip(&l.redirect, w.saturating_sub(4))),
+                Span::styled("▏", Style::default().fg(ACCENT)),
+            ]));
+        }
+    }
+    let hint = match &p.login {
+        Some(l) if l.redirect.is_empty() && !l.url.is_empty() => " o open the page again · paste or type the url · enter send · esc leave the login",
+        Some(_) => " enter send the url · ctrl+u clear · esc leave the login",
+        None => " j/k move · enter sign in · r reconnect · ctrl+r reload · esc close",
+    };
+    let height = (lines.len() as u16 + 4).min(area.height.saturating_sub(2)).max(6);
+    let rect = Rect { x: area.x + (area.width.saturating_sub(width)) / 2, y: area.y + (area.height.saturating_sub(height)) / 2, width, height };
+    f.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(format!(" mcp · {} ", render::clip(&label, w.saturating_sub(10))), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
+        .title_bottom(Line::styled(render::clip(hint, w), Style::default().fg(DIM)));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let skip = match cursor_at {
+        Some(at) => (at + 1).saturating_sub(inner.height as usize),
+        None => {
+            let row = p.servers.iter().take(p.cursor + 1).map(|s| 1 + usize::from(!s.error.is_empty())).sum::<usize>() + 1;
+            row.saturating_sub(inner.height as usize)
+        }
+    };
+    f.render_widget(Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()), Rect { y: inner.y, height: inner.height, ..inner });
+    rect
 }
 
 fn draw_history(f: &mut Frame, app: &App, area: Rect) {

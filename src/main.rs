@@ -13,6 +13,7 @@ mod newchat;
 mod places;
 mod leader;
 mod links;
+mod mcp;
 mod paste;
 mod search;
 mod seat;
