@@ -725,37 +725,39 @@ impl App {
     }
 
     fn move_chat(&mut self, arg: &str) {
-        use crate::places::{block_id, fresh_id};
+        use crate::places::{block_id, fresh_id, shown_index, shown_number};
         let Some(name) = self.selected.clone() else { return self.say("no chat in focus", true) };
         let blocks = self.blocks_now();
         let alive = self.alive();
         let root = self.family().0.unwrap_or_else(|| name.clone());
         let here = blocks.iter().position(|b| b.keys.contains(&name)).or_else(|| blocks.iter().position(|b| b.keys.contains(&root)));
         let others = |i: usize| blocks[i].keys.iter().any(|k| alive.contains(k) && *k != name);
-        let fresh = || (fresh_id(), blocks.len() + 1);
+        let count = blocks.iter().filter(|b| b.keys.iter().any(|k| alive.contains(k))).count();
         let target = match arg {
             "next" | ">" | "+" => match (here.map_or(0, |h| h + 1)..blocks.len()).find(|&i| others(i)) {
-                Some(i) => (block_id(&blocks, i), i + 1),
+                Some(i) => block_id(&blocks, i),
                 None if here.is_some_and(|h| !others(h)) => return self.say("this chat is already alone in the last block", false),
-                None => fresh(),
+                None => fresh_id(),
             },
             "prev" | "previous" | "<" | "-" => match here.and_then(|h| (0..h).rev().find(|&i| others(i))) {
-                Some(i) => (block_id(&blocks, i), i + 1),
+                Some(i) => block_id(&blocks, i),
                 None => return self.say("there is no block before this one", false),
             },
-            "new" => fresh(),
-            n => match n.parse::<usize>() {
-                Ok(n) if n > 0 && n <= blocks.len() => (block_id(&blocks, n - 1), n),
-                Ok(n) if n == blocks.len() + 1 => fresh(),
+            "new" => fresh_id(),
+            n => match n.parse::<usize>().ok().map(|n| (n, shown_index(&blocks, &alive, n))) {
+                Some((_, Some(i))) if here == Some(i) && blocks[i].keys.contains(&name) => {
+                    return self.say(format!("this chat is already in block {n}"), false);
+                }
+                Some((_, Some(i))) => block_id(&blocks, i),
+                Some((n, None)) if n == count + 1 => fresh_id(),
                 _ => return self.say("which block? :move 2 · next · prev · new", true),
             },
         };
-        if here == Some(target.1 - 1) && blocks[target.1 - 1].keys.contains(&name) {
-            return self.say(format!("this chat is already in block {}", target.1), false);
-        }
-        self.places.move_to(&name, &target.0);
+        self.places.move_to(&name, &target);
         self.rebuild();
-        self.say(format!("moved to block {}", target.1), false);
+        let now = self.blocks_now();
+        let number = now.iter().position(|b| b.keys.contains(&name)).map(|i| shown_number(&now, &self.alive(), i)).unwrap_or(0);
+        self.say(format!("moved to block {number}"), false);
     }
 
     fn target_block(&self) -> String {
@@ -2368,5 +2370,13 @@ mod tests {
         app.switch_to(Some("zz-c".into()));
         app.move_chat("next");
         assert_eq!(app.block_seats("b1"), vec!["zz-c".to_string()]);
+        let mut app = app_with(&[&["zz-a"], &["zz-b"], &["zz-c"]]);
+        app.switch_to(Some("zz-b".into()));
+        app.move_chat("3");
+        assert_eq!(app.block_seats("b2"), vec!["zz-c".to_string(), "zz-b".to_string()]);
+        assert!(app.rows.iter().any(|r| matches!(r, Row::Header { label, .. } if label == "block 2")));
+        assert!(!app.rows.iter().any(|r| matches!(r, Row::Header { label, .. } if label == "block 3")));
+        app.move_chat("2");
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("this chat is already in block 2"));
     }
 }

@@ -96,14 +96,26 @@ impl Places {
     }
 }
 
+fn filled(b: &Block, alive: &HashSet<String>) -> bool {
+    b.keys.iter().any(|k| alive.contains(k))
+}
+
+pub fn shown_number(blocks: &[Block], alive: &HashSet<String>, index: usize) -> usize {
+    blocks.iter().take(index).filter(|b| filled(b, alive)).count() + 1
+}
+
+pub fn shown_index(blocks: &[Block], alive: &HashSet<String>, number: usize) -> Option<usize> {
+    blocks.iter().enumerate().filter(|(_, b)| filled(b, alive)).nth(number.checked_sub(1)?).map(|(i, _)| i)
+}
+
 pub fn target_for(blocks: &[Block], alive: &HashSet<String>, from: usize, size: usize) -> (String, usize) {
     let count = |b: &Block| b.keys.iter().filter(|k| alive.contains(*k)).count();
     for (i, b) in blocks.iter().enumerate().skip(from) {
         if count(b) < size {
-            return (block_id(blocks, i), i + 1);
+            return (block_id(blocks, i), shown_number(blocks, alive, i));
         }
     }
-    (fresh_id(), blocks.len() + 1)
+    (fresh_id(), shown_number(blocks, alive, blocks.len()))
 }
 
 #[cfg(test)]
@@ -126,6 +138,12 @@ mod tests {
         assert_eq!(n, 2);
         let gone = vec![block("one", &["a", "b", "c", "dead"])];
         assert_eq!(target_for(&gone, &alive, 0, 4).0, "one");
+        let hole = vec![block("one", &["a"]), block("two", &["dead"]), block("three", &["b", "c", "d", "e"])];
+        assert_eq!(target_for(&hole, &alive, 2, 4).1, 3);
+        assert_eq!(target_for(&hole, &alive, 1, 4), ("two".to_string(), 2));
+        assert_eq!(shown_number(&hole, &alive, 2), 2);
+        assert_eq!(shown_index(&hole, &alive, 2), Some(2));
+        assert_eq!(shown_index(&hole, &alive, 3), None);
     }
 
     #[test]

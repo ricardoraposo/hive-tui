@@ -58,12 +58,14 @@ pub fn build(blocks: &[Block], seats: &[Seat], current: Option<usize>, open: &Ha
             }
         }
     }
+    let mut number = 0;
     for (i, block) in blocks.iter().enumerate() {
         let here: Vec<&str> = block.keys.iter().map(String::as_str).filter(|k| alive.contains_key(k)).collect();
         if here.is_empty() {
             continue;
         }
-        let label = if block.label.trim().is_empty() { format!("block {}", i + 1) } else { format!("{} · {}", i + 1, block.label) };
+        number += 1;
+        let label = if block.label.trim().is_empty() { format!("block {number}") } else { format!("{number} · {}", block.label) };
         rows.push(Row::Header { label, current: current == Some(i), block: true });
         for name in here {
             emit(name, 0, &kids, open, selected, &mut rows, &mut depth, &mut seen);
