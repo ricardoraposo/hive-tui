@@ -1,0 +1,149 @@
+mod api;
+mod app;
+mod blocks;
+mod paths;
+mod render;
+mod commands;
+mod images;
+mod tree;
+mod select;
+mod newchat;
+mod places;
+mod leader;
+mod paste;
+mod seat;
+mod shell;
+mod transcript;
+mod ui;
+mod views;
+
+use app::{App, Msg};
+use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
+use ratatui::crossterm::execute;
+use std::io::{Write, stdout};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SEATS_EVERY: Duration = Duration::from_millis(1200);
+const LAYOUT_EVERY: Duration = Duration::from_secs(5);
+const LIMITS_EVERY: Duration = Duration::from_secs(120);
+
+fn watch(tx: mpsc::Sender<Msg>, wake: Arc<AtomicBool>) {
+    let socket = paths::hive_socket();
+    let mut layout_at: Option<Instant> = None;
+    let mut limits_at: Option<Instant> = None;
+    loop {
+        if limits_at.is_none_or(|at| at.elapsed() >= LIMITS_EVERY) {
+            limits_at = Some(Instant::now());
+            let limits = api::get(&socket, "/api/limits").unwrap_or_default();
+            if tx.send(Msg::Limits(limits)).is_err() {
+                return;
+            }
+        }
+        if tx.send(Msg::Seats(api::fetch_seats(&socket))).is_err() {
+            return;
+        }
+        if layout_at.is_none_or(|at| at.elapsed() >= LAYOUT_EVERY) {
+            layout_at = Some(Instant::now());
+            if tx.send(Msg::Layout(blocks::read())).is_err() {
+                return;
+            }
+        }
+        let started = Instant::now();
+        while started.elapsed() < SEATS_EVERY {
+            if wake.swap(false, Ordering::Relaxed) {
+                layout_at = None;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn dump() -> Result<(), String> {
+    let seats = api::fetch_seats(&paths::hive_socket())?;
+    let mut app = App::new();
+    app.on_msg(Msg::Seats(Ok(seats)));
+    app.on_msg(Msg::Layout(blocks::read()));
+    for row in &app.rows {
+        match row {
+            app::Row::Header { label, current, .. } => println!("\n{}{}", label.to_uppercase(), if *current { "  (on screen)" } else { "" }),
+            app::Row::Settled { count, .. } => println!("  {count} settled"),
+            app::Row::Seat(name) => {
+                let s = app.seat(name).cloned().unwrap_or_default();
+                println!("  {:<10} {:<40} {} · {}", s.state, s.label(), s.agent, s.model);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    if std::env::args().any(|a| a == "--list") {
+        if let Err(e) = dump() {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let (tx, rx) = mpsc::channel();
+    let wake = Arc::new(AtomicBool::new(false));
+    {
+        let wake = wake.clone();
+        let tx = tx.clone();
+        thread::spawn(move || watch(tx, wake));
+    }
+    let mut terminal = ratatui::init();
+    let _ = execute!(stdout(), EnableBracketedPaste, EnableMouseCapture, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
+    let _ = stdout().write_all(b"\x1b[>4;2m");
+    let _ = stdout().flush();
+    let mut app = App::new();
+    app.tx = Some(tx);
+    app.images = images::Images::detect();
+    if app.images.on() {
+        app.say(format!("images on: {}", app.images.kind), false);
+    }
+    let mut keylog = std::env::var_os("HIVE_TUI_KEYLOG").and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+    let result = (|| -> std::io::Result<()> {
+        loop {
+            while let Ok(msg) = rx.try_recv() {
+                app.on_msg(msg);
+            }
+            app.on_tick();
+            terminal.draw(|f| ui::draw(f, &mut app))?;
+            if event::poll(Duration::from_millis(100))? {
+                loop {
+                    let got = event::read()?;
+                    if let Some(log) = keylog.as_mut() {
+                        let _ = writeln!(log, "{got:?}");
+                    }
+                    match got {
+                        Event::Key(key) if key.kind != KeyEventKind::Release => app.on_key(key),
+                        Event::Paste(text) => app.on_paste(text),
+                        Event::Mouse(m) => app.on_mouse(m),
+                        _ => {}
+                    }
+                    if app.quit || !event::poll(Duration::ZERO)? {
+                        break;
+                    }
+                }
+            }
+            if app.refresh {
+                app.refresh = false;
+                wake.store(true, Ordering::Relaxed);
+            }
+            if app.quit {
+                return Ok(());
+            }
+        }
+    })();
+    let _ = stdout().write_all(b"\x1b[>4m");
+    let _ = execute!(stdout(), PopKeyboardEnhancementFlags, DisableMouseCapture, DisableBracketedPaste);
+    ratatui::restore();
+    if let Err(e) = result {
+        eprintln!("{e}");
+    }
+}
