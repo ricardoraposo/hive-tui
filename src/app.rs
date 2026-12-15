@@ -1324,6 +1324,10 @@ impl App {
                         return self.rebuild();
                     }
                     self.view = View::Chats;
+                    if !self.filter.is_empty() {
+                        self.filter.clear();
+                        self.rebuild();
+                    }
                     self.switch_to(Some(name));
                     self.focus = Focus::Chat;
                     return;
@@ -1903,7 +1907,15 @@ impl App {
                 self.focus = Focus::Chat;
                 self.rebuild();
             }
-            KeyCode::Enter => self.focus = Focus::Chat,
+            KeyCode::Enter => {
+                let picked = self.selected.clone().filter(|n| self.seat_names().contains(n));
+                self.filter.clear();
+                self.focus = Focus::Chat;
+                self.rebuild();
+                if let Some(name) = picked {
+                    self.switch_to(Some(name));
+                }
+            }
             KeyCode::Down => self.step(1),
             KeyCode::Up => self.step(-1),
             KeyCode::Backspace => {
@@ -2070,6 +2082,15 @@ impl App {
                 self.filter = arg.clone();
                 self.focus = Focus::Chat;
                 self.rebuild();
+                if !self.filter.is_empty() {
+                    let first = self.seat_names().first().cloned();
+                    self.filter.clear();
+                    self.rebuild();
+                    match first {
+                        Some(name) => self.switch_to(Some(name)),
+                        None => self.say(format!("no chat matches {arg}"), true),
+                    }
+                }
             }
             "help" | "h" => self.help = true,
             other if commands::NATIVE.iter().any(|(n, _)| *n == other) => {

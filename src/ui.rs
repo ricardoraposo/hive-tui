@@ -1017,7 +1017,7 @@ fn draw_hints(f: &mut Frame, app: &App, hints: Rect, panes: usize) {
         Focus::NewChat => "tab next field · j/k choose · enter opens the chat · shift+enter new line · ctrl+c clear · ctrl+v image · esc cancels",
         Focus::Input => "enter send · shift+enter new line · ctrl+c clear (empty: stop) · ctrl+u/d scroll · ctrl+v image · ctrl+s steer in now · / commands · esc back",
         Focus::Answer => "j/k move · 1-9 or enter pick · o own answer · esc back",
-        Focus::Filter => "type to find · enter keep · esc clear",
+        Focus::Filter => "type to find · ↑↓ move · enter open it and show every chat again · esc cancel",
         Focus::Pick => "j/k move · enter or 1-9 pick · esc back",
         Focus::Command => "",
         Focus::Queue => "j/k move · s or enter steer it in now · d drop · e edit · esc back",
