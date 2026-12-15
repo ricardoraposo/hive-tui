@@ -1570,7 +1570,34 @@ impl App {
         self.selection = Some(sel);
     }
 
+    fn step_away_from(&mut self, name: &str) {
+        let zoomed = std::mem::replace(&mut self.zoom, false);
+        let panes: Vec<String> = self.panes().into_iter().filter(|n| self.seat(n).is_some()).collect();
+        self.zoom = zoomed;
+        let at = panes.iter().position(|n| n == name);
+        let beside = at.and_then(|i| panes.get(i + 1).or_else(|| i.checked_sub(1).and_then(|j| panes.get(j)))).cloned();
+        if let Some(next) = beside {
+            return self.switch_to(Some(next));
+        }
+        let starts = self.block_starts();
+        let names = self.seat_names();
+        let here = names.iter().position(|n| n == name).unwrap_or(0);
+        let block = starts.iter().rposition(|&s| s <= here).unwrap_or(0);
+        if starts.len() < 2 {
+            return;
+        }
+        self.step_block(if block > 0 { -1 } else { 1 });
+        if block > 0 {
+            if let Some(last) = self.panes().last().cloned() {
+                self.switch_to(Some(last));
+            }
+        }
+    }
+
     fn close_chat(&mut self, name: String) {
+        if self.selected.as_deref() == Some(name.as_str()) {
+            self.step_away_from(&name);
+        }
         let place = self.seat(&name).map(|s| s.place.clone()).unwrap_or_default();
         let n = name.clone();
         self.say(format!("closing {name}…"), false);
@@ -2238,3 +2265,40 @@ impl App {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocks::{Block, Layout};
+
+    fn app_with(blocks: &[&[&str]]) -> App {
+        let mut app = App::new();
+        app.places = crate::places::Places::default();
+        app.seats = blocks.iter().flat_map(|b| b.iter()).map(|n| Seat { name: n.to_string(), state: "idle".into(), ..Default::default() }).collect();
+        app.layout = Some(Layout {
+            blocks: blocks.iter().enumerate().map(|(i, b)| Block { id: format!("b{i}"), label: String::new(), keys: b.iter().map(|n| n.to_string()).collect() }).collect(),
+            current: Some(0),
+            follow_up: None,
+        });
+        app.rebuild();
+        app
+    }
+
+    fn after_closing(blocks: &[&[&str]], closing: &str) -> Option<String> {
+        let mut app = app_with(blocks);
+        app.switch_to(Some(closing.to_string()));
+        app.step_away_from(closing);
+        app.selected
+    }
+
+    #[test]
+    fn closing_a_chat_moves_to_the_one_beside_or_the_block_before() {
+        let layout: &[&[&str]] = &[&["zz-a", "zz-b", "zz-c"], &["zz-d"], &["zz-e", "zz-f"]];
+        assert_eq!(after_closing(layout, "zz-b").as_deref(), Some("zz-c"));
+        assert_eq!(after_closing(layout, "zz-c").as_deref(), Some("zz-b"));
+        assert_eq!(after_closing(layout, "zz-d").as_deref(), Some("zz-c"));
+        assert_eq!(after_closing(layout, "zz-f").as_deref(), Some("zz-e"));
+        let alone_first: &[&[&str]] = &[&["zz-a"], &["zz-d", "zz-e"]];
+        assert_eq!(after_closing(alone_first, "zz-a").as_deref(), Some("zz-d"));
+    }
+}
