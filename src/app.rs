@@ -24,9 +24,10 @@ pub enum Focus {
     NewChat,
 }
 
-pub const COMMANDS: [(&str, &str); 23] = [
+pub const COMMANDS: [(&str, &str); 24] = [
     ("q", "close the hive tui (also :q! :qa :wq :x, or ZZ)"),
     ("new", "new chat panel: :new [prompt]"),
+    ("history", "closed chats, to open again: :history [words]"),
     ("close", "close the chat in focus, like the app's close (:close! skips the question)"),
     ("block", "go to a block: :block 2"),
     ("usage", "usage and limits"),
@@ -77,6 +78,7 @@ pub enum Msg {
     Agents(Result<Vec<crate::newchat::Agent>, String>),
     Models(String, Result<Vec<crate::newchat::Model>, String>),
     BlockSize(usize),
+    History(Result<Vec<crate::history::Entry>, String>),
 }
 
 #[derive(Default)]
@@ -135,6 +137,7 @@ pub struct App {
     pub links_print: u64,
     pub links_dirty: bool,
     pub pressed_link: Option<String>,
+    pub history: Option<crate::history::History>,
     pub depth: HashMap<String, usize>,
     pub settled_open: std::collections::HashSet<String>,
     pub awaiting: Option<(std::collections::HashSet<String>, String, Instant, String)>,
@@ -220,6 +223,7 @@ impl App {
             links_print: 0,
             links_dirty: false,
             pressed_link: None,
+            history: None,
             depth: HashMap::new(),
             settled_open: std::collections::HashSet::new(),
             awaiting: None,
@@ -284,6 +288,11 @@ impl App {
             }
             Msg::Spawned(Err(e)) => {
                 self.awaiting = None;
+                if let Some(h) = self.history.as_mut() {
+                    h.reviving = false;
+                    h.error = Some(format!("could not reopen it: {e}"));
+                    return;
+                }
                 if let Some(nc) = self.new_chat.as_mut() {
                     nc.sending = false;
                 }
@@ -306,6 +315,15 @@ impl App {
                 }
             }
             Msg::BlockSize(n) => self.block_size = n,
+            Msg::History(found) => {
+                if let Some(h) = self.history.as_mut() {
+                    h.loading = false;
+                    match found {
+                        Ok(entries) => h.entries = entries,
+                        Err(e) => h.error = Some(e),
+                    }
+                }
+            }
             Msg::Seats(Err(e)) => {
                 self.error = Some(e);
                 self.loaded = true;
@@ -644,6 +662,86 @@ impl App {
         });
     }
 
+    fn target_block(&self) -> String {
+        let blocks = self.blocks_now();
+        let from = self
+            .selected
+            .as_ref()
+            .and_then(|n| blocks.iter().position(|b| b.keys.contains(n)))
+            .or(self.layout.as_ref().and_then(|l| l.current))
+            .unwrap_or(0);
+        crate::places::target_for(&blocks, &self.alive(), from, self.block_size).0
+    }
+
+    fn open_history(&mut self) {
+        self.help = false;
+        self.leader = None;
+        self.history = Some(crate::history::History { loading: true, ..Default::default() });
+        self.spawn_fetch(|| Msg::History(crate::history::fetch()));
+    }
+
+    fn key_history(&mut self, key: KeyEvent, ctrl: bool) {
+        let alive = self.alive();
+        let Some(h) = self.history.as_mut() else { return };
+        if h.reviving {
+            if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
+                self.awaiting = None;
+                self.history = None;
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => self.history = None,
+            KeyCode::Char('c') if ctrl => {
+                if h.query.is_empty() {
+                    self.history = None;
+                } else {
+                    h.query.clear();
+                    h.cursor = 0;
+                }
+            }
+            KeyCode::Char('u') if ctrl => {
+                h.query.clear();
+                h.cursor = 0;
+            }
+            KeyCode::Down | KeyCode::Tab => h.step(1),
+            KeyCode::Up | KeyCode::BackTab => h.step(-1),
+            KeyCode::Char('n') | KeyCode::Char('j') if ctrl => h.step(1),
+            KeyCode::Char('p') | KeyCode::Char('k') if ctrl => h.step(-1),
+            KeyCode::PageDown => h.step(10),
+            KeyCode::PageUp => h.step(-10),
+            KeyCode::Backspace => h.erase(),
+            KeyCode::Char('r') if ctrl => {
+                h.loading = true;
+                h.error = None;
+                self.spawn_fetch(|| Msg::History(crate::history::fetch()));
+            }
+            KeyCode::Enter => {
+                let Some(entry) = h.current() else { return };
+                if !entry.seat.is_empty() && alive.contains(&entry.seat) {
+                    self.history = None;
+                    self.view = View::Chats;
+                    self.switch_to(Some(entry.seat.clone()));
+                    self.focus = Focus::Chat;
+                    return self.say(format!("{} is already open", entry.seat), false);
+                }
+                h.reviving = true;
+                h.error = None;
+                let body = crate::history::revive_body(&entry);
+                let target = self.target_block();
+                self.awaiting = Some((alive, String::new(), Instant::now(), target));
+                self.spawn_fetch(move || {
+                    Msg::Spawned(
+                        crate::api::post(&crate::paths::hive_socket(), "/api/revive", &body)
+                            .map(|r| r.get("name").and_then(serde_json::Value::as_str).unwrap_or("").to_string()),
+                    )
+                });
+            }
+            KeyCode::Char(ch) if !ctrl => h.typed(ch),
+            _ => {}
+        }
+    }
+
     fn close_new_chat(&mut self) {
         self.new_chat = None;
         self.focus = Focus::Chat;
@@ -761,6 +859,7 @@ impl App {
         if let Some(name) = born {
             self.awaiting = None;
             self.new_chat = None;
+            self.history = None;
             if !target.is_empty() {
                 self.places.put(&name, &target);
                 self.rebuild();
@@ -1528,6 +1627,9 @@ impl App {
         self.touched = true;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if self.history.is_some() {
+            return self.key_history(key, ctrl);
+        }
         if ctrl && key.code == KeyCode::Char('c') {
             self.help = false;
             self.pending_z = false;
@@ -1702,6 +1804,7 @@ impl App {
                 self.open_viewer(None);
             }
             "@new" => self.open_new_chat(String::new()),
+            "@history" => self.open_history(),
             "@refresh" => {
                 self.refresh = true;
                 self.say("refreshing", false);
@@ -1898,6 +2001,12 @@ impl App {
             "q" | "q!" | "qa" | "qa!" | "qall" | "quit" | "quit!" | "wq" | "wq!" | "wqa" | "x" | "xa" | "exit" => self.quit = true,
             "w" => self.say("nothing to write here; :q closes", false),
             "new" | "spawn" => self.open_new_chat(arg.clone()),
+            "history" | "hist" | "his" | "reopen" => {
+                self.open_history();
+                if let Some(h) = self.history.as_mut() {
+                    h.query = arg.clone();
+                }
+            }
             "block" | "b" => match arg.parse::<usize>() {
                 Ok(n) if n > 0 => {
                     self.view = View::Chats;

@@ -4,6 +4,7 @@ mod blocks;
 mod paths;
 mod render;
 mod commands;
+mod history;
 mod images;
 mod tree;
 mod select;

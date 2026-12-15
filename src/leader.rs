@@ -7,6 +7,7 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("q", "queue of this chat", "queue"),
     ("x", "close this chat", "close"),
     ("z", "only this chat / the whole block", "zoom"),
+    ("h", "history: open a closed chat again", "@history"),
     ("l", "hide or show the list", "list"),
     ("t", "show or fold tools", "tools"),
     ("o", "images of this chat", "@images"),

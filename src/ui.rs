@@ -68,6 +68,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.viewer.is_some() {
         draw_viewer(f, app, area);
     }
+    if app.history.is_some() {
+        draw_history(f, app, area);
+    }
     if let Some((title, detail)) = app.toast.as_ref().map(|(t, d, _)| (t.clone(), d.clone())) {
         draw_toast(f, &title, &detail, area);
     }
@@ -78,6 +81,92 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         app.links = crate::links::scan(f.buffer_mut(), &bodies);
         app.links_dirty = true;
     }
+}
+
+fn draw_history(f: &mut Frame, app: &App, area: Rect) {
+    let Some(h) = app.history.as_ref() else { return };
+    let alive = app.seats.iter().map(|s| s.name.as_str()).collect::<std::collections::HashSet<_>>();
+    f.render_widget(Clear, area);
+    let [head, search, body, foot] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(2), Constraint::Min(2), Constraint::Length(1)]).areas(area);
+    let shown = h.shown();
+    let count = if h.loading {
+        "reading the archives…".to_string()
+    } else if h.query.trim().is_empty() {
+        format!("{} chats", h.entries.len())
+    } else {
+        format!("{} of {}", shown.len(), h.entries.len())
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" ⟲ history ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("· {count}"), Style::default().fg(DIM)),
+        ])),
+        head,
+    );
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled(" › ", Style::default().fg(ACCENT)),
+                Span::raw(h.query.clone()),
+                Span::styled("▏", Style::default().fg(ACCENT)),
+                if h.query.is_empty() { Span::styled("type to search titles, prompts, folders, models", Style::default().fg(DIM)) } else { Span::raw("") },
+            ]),
+            Line::from(""),
+        ]),
+        search,
+    );
+    f.set_cursor_position(Position::new(search.x + 3 + h.query.width() as u16, search.y));
+    let width = body.width as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    if let Some(e) = &h.error {
+        lines.push(Line::styled(format!("  {e}"), Style::default().fg(NEEDS)));
+        lines.push(Line::from(""));
+    }
+    if h.reviving {
+        lines.push(Line::styled(format!("  {} opening it again…", SPINNER[(app.tick as usize) % SPINNER.len()]), Style::default().fg(WORKING)));
+    } else if !h.loading && shown.is_empty() {
+        lines.push(Line::styled(if h.entries.is_empty() { "  nothing in the archives yet" } else { "  nothing matches" }, Style::default().fg(DIM)));
+    }
+    let per = 3usize;
+    let room = (body.height as usize).saturating_sub(lines.len()) / per;
+    let start = if room == 0 { h.cursor } else { h.cursor.saturating_sub(room.saturating_sub(1)) };
+    let now = crate::history::now_ms();
+    if !h.reviving {
+        for (i, e) in shown.iter().enumerate().skip(start).take(room.max(1)) {
+            let on = i == h.cursor;
+            let bg = if on { Style::default().bg(SELECTED) } else { Style::default() };
+            let open = !e.seat.is_empty() && alive.contains(e.seat.as_str());
+            let when = crate::history::ago(e.at, now);
+            let mark = if on { "▌ " } else { "  " };
+            let badge = if open { " ● open" } else { "" };
+            let title_room = width.saturating_sub(mark.width() + when.width() + badge.width() + 2);
+            let title = render::clip(if e.title.trim().is_empty() { &e.id } else { &e.title }, title_room);
+            let gap = width.saturating_sub(mark.width() + title.width() + badge.width() + when.width() + 1);
+            lines.push(Line::from(vec![
+                Span::styled(mark, bg.fg(ACCENT)),
+                Span::styled(title, bg.add_modifier(Modifier::BOLD)),
+                Span::styled(badge, bg.fg(DONE)),
+                Span::styled(" ".repeat(gap), bg),
+                Span::styled(format!("{when} "), bg.fg(DIM)),
+            ]));
+            let folder = e.cwd.rsplit('/').find(|p| !p.is_empty()).unwrap_or("");
+            let model = if e.model.is_empty() { String::new() } else { format!(" · {}", e.model) };
+            let where_ = if e.where_ == "cloud" { " · cloud" } else { "" };
+            let prompt: String = e.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+            let meta = format!("{}{model}{where_} · {folder}", e.agent);
+            let meta = if prompt.is_empty() { meta } else { format!("{meta} · {prompt}") };
+            let meta = render::clip(&meta, width.saturating_sub(5));
+            let fill = width.saturating_sub(4 + meta.width());
+            lines.push(Line::from(vec![Span::styled("    ", bg), Span::styled(meta, bg.fg(DIM)), Span::styled(" ".repeat(fill), bg)]));
+            lines.push(Line::from(""));
+        }
+    }
+    f.render_widget(Paragraph::new(lines), body);
+    f.render_widget(
+        Paragraph::new(Line::styled(" type to search · ↑↓ or ctrl+n/p move · enter open again · ctrl+r reload · esc close", Style::default().fg(DIM))),
+        foot,
+    );
 }
 
 fn draw_viewer(f: &mut Frame, app: &mut App, area: Rect) {
@@ -971,6 +1060,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("space", "leader: a menu of the rest, one key at a time"),
         ("n", "next chat that needs you"),
         ("/", "find a chat"),
+        ("space h  :history", "closed chats: search and open one again"),
         ("", ""),
         ("the block", ""),
         ("i  enter", "write to it (enter answers a question)"),
