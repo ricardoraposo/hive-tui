@@ -32,6 +32,7 @@ block and have no parent go to `outside blocks`.
 | `j` / `k` | scroll the chat one line |
 | `h` / `l` | other chat of the block; past the edge, the block beside |
 | `space n` / `space p` | next / previous block |
+| `space >` / `space <` | move the chat in focus to the next / previous block |
 | click in the list, `ctrl+n` / `ctrl+p` | pick a chat / next or previous chat |
 | `1`-`9` | jump to a block |
 | `n` | next chat that needs you |
@@ -141,6 +142,7 @@ The map lives in `src/leader.rs`.
 | `:q` | closes the hive tui; `:q!`, `:qa`, `:wq`, `:x` and the keys `ZZ` / `ZQ` too. Nothing else closes it: `ctrl+c` only leaves what you are in |
 | `:close` | closes the chat in focus after a `y`, like the app's close; `:close!` skips the question |
 | `:new [prompt]` | opens the new chat panel (also `space N`) |
+| `:move 2` · `next` · `prev` · `new` | moves the chat in focus to another block; only the hive tui sees it |
 | `:block 2` | goes to a block |
 | `:usage`, `:providers`, `:chats` | switch the screen |
 | `:mode smart` / `queue` / `steer` | what a message does while a turn runs |

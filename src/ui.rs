@@ -1075,6 +1075,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("j / k", "scroll the chat one line"),
         ("h / l", "other chat of the block; past the edge, the block beside"),
         ("space n / space p", "next / previous block (the list is for watching; click a chat)"),
+        ("space > / space <", "move this chat to the next / previous block (:move 2, space b m for a new block)"),
         ("ctrl+n / ctrl+p", "next / previous chat, from anywhere"),
         ("1-9", "jump to block"),
         ("] / [", "next / previous sub chat of this family (it opens beside the block)"),

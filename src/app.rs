@@ -24,12 +24,13 @@ pub enum Focus {
     NewChat,
 }
 
-pub const COMMANDS: [(&str, &str); 24] = [
+pub const COMMANDS: [(&str, &str); 25] = [
     ("q", "close the hive tui (also :q! :qa :wq :x, or ZZ)"),
     ("new", "new chat panel: :new [prompt]"),
     ("history", "closed chats, to open again: :history [words]"),
     ("close", "close the chat in focus, like the app's close (:close! skips the question)"),
     ("block", "go to a block: :block 2"),
+    ("move", "move the chat in focus to a block: :move 2 · next · prev · new"),
     ("usage", "usage and limits"),
     ("providers", "providers"),
     ("chats", "back to the chats"),
@@ -429,7 +430,7 @@ impl App {
         if !self.filter.is_empty() {
             rows.push(Row::Header { label: format!("matching “{}”", self.filter), current: false, block: false });
             rows.extend(by_state.iter().filter(|s| self.matches(s)).map(|s| Row::Seat(s.name.clone())));
-        } else if let Some(layout) = self.layout.as_ref().filter(|l| !l.blocks.is_empty() || !self.places.list.is_empty()) {
+        } else if let Some(layout) = self.layout.as_ref().filter(|l| !l.blocks.is_empty() || !self.places.list.is_empty() || !self.places.moves.is_empty()) {
             let blocks = self.places.apply(&layout.blocks);
             let tree = crate::tree::build(&blocks, &self.seats, layout.current, &self.settled_open, self.selected.as_deref());
             self.depth = tree.depth;
@@ -709,6 +710,40 @@ impl App {
                 Msg::Context(name, turns, pct)
             });
         }
+    }
+
+    fn move_chat(&mut self, arg: &str) {
+        use crate::places::{block_id, fresh_id};
+        let Some(name) = self.selected.clone() else { return self.say("no chat in focus", true) };
+        let blocks = self.blocks_now();
+        let alive = self.alive();
+        let root = self.family().0.unwrap_or_else(|| name.clone());
+        let here = blocks.iter().position(|b| b.keys.contains(&name)).or_else(|| blocks.iter().position(|b| b.keys.contains(&root)));
+        let others = |i: usize| blocks[i].keys.iter().any(|k| alive.contains(k) && *k != name);
+        let fresh = || (fresh_id(), blocks.len() + 1);
+        let target = match arg {
+            "next" | ">" | "+" => match (here.map_or(0, |h| h + 1)..blocks.len()).find(|&i| others(i)) {
+                Some(i) => (block_id(&blocks, i), i + 1),
+                None if here.is_some_and(|h| !others(h)) => return self.say("this chat is already alone in the last block", false),
+                None => fresh(),
+            },
+            "prev" | "previous" | "<" | "-" => match here.and_then(|h| (0..h).rev().find(|&i| others(i))) {
+                Some(i) => (block_id(&blocks, i), i + 1),
+                None => return self.say("there is no block before this one", false),
+            },
+            "new" => fresh(),
+            n => match n.parse::<usize>() {
+                Ok(n) if n > 0 && n <= blocks.len() => (block_id(&blocks, n - 1), n),
+                Ok(n) if n == blocks.len() + 1 => fresh(),
+                _ => return self.say("which block? :move 2 · next · prev · new", true),
+            },
+        };
+        if here == Some(target.1 - 1) && blocks[target.1 - 1].keys.contains(&name) {
+            return self.say(format!("this chat is already in block {}", target.1), false);
+        }
+        self.places.move_to(&name, &target.0);
+        self.rebuild();
+        self.say(format!("moved to block {}", target.1), false);
     }
 
     fn target_block(&self) -> String {
@@ -2109,6 +2144,10 @@ impl App {
                 }
                 _ => self.say("which block? :block 2", true),
             },
+            "move" | "mv" => {
+                self.view = View::Chats;
+                self.move_chat(&arg);
+            }
             "usage" => self.open_view(View::Usage),
             "providers" => self.open_view(View::Providers),
             "chats" => self.view = View::Chats,
@@ -2300,5 +2339,25 @@ mod tests {
         assert_eq!(after_closing(layout, "zz-f").as_deref(), Some("zz-e"));
         let alone_first: &[&[&str]] = &[&["zz-a"], &["zz-d", "zz-e"]];
         assert_eq!(after_closing(alone_first, "zz-a").as_deref(), Some("zz-d"));
+    }
+
+    #[test]
+    fn moving_a_chat_takes_it_to_the_block_asked_and_keeps_it_in_focus() {
+        let mut app = app_with(&[&["zz-a", "zz-b"], &["zz-c"]]);
+        app.switch_to(Some("zz-b".into()));
+        app.move_chat("next");
+        assert_eq!(app.block_seats("b1"), vec!["zz-c".to_string(), "zz-b".to_string()]);
+        assert_eq!(app.selected.as_deref(), Some("zz-b"));
+        assert_eq!(app.panes(), vec!["zz-c".to_string(), "zz-b".to_string()]);
+        app.move_chat("prev");
+        assert_eq!(app.block_seats("b0"), vec!["zz-a".to_string(), "zz-b".to_string()]);
+        app.move_chat("new");
+        assert_eq!(app.blocks_now().len(), 3);
+        assert_eq!(app.panes(), vec!["zz-b".to_string()]);
+        app.move_chat("1");
+        assert_eq!(app.blocks_now()[0].keys, vec!["zz-a".to_string(), "zz-b".to_string()]);
+        app.switch_to(Some("zz-c".into()));
+        app.move_chat("next");
+        assert_eq!(app.block_seats("b1"), vec!["zz-c".to_string()]);
     }
 }
