@@ -1014,13 +1014,13 @@ fn draw_pane(f: &mut Frame, app: &mut App, name: &str, area: Rect) {
 
 fn draw_hints(f: &mut Frame, app: &App, hints: Rect, panes: usize) {
     let hint = match app.focus {
-        Focus::NewChat => "tab next field · j/k choose · enter opens the chat · shift+enter new line · ctrl+c clear · ctrl+v image · esc cancels",
+        Focus::NewChat => "tab next field · j/k or ctrl+n/p choose · enter opens the chat · shift+enter new line · ctrl+c clear · ctrl+v image · esc cancels",
         Focus::Input => "enter send · shift+enter new line · ctrl+c clear (empty: stop) · ctrl+u/d scroll · ctrl+v image · ctrl+s steer in now · / commands · esc back",
-        Focus::Answer => "j/k move · 1-9 or enter pick · o own answer · esc back",
+        Focus::Answer => "j/k or ctrl+n/p move · 1-9 or enter pick · o own answer · esc back",
         Focus::Filter => "type to find · ↑↓ move · enter open it and show every chat again · esc cancel",
-        Focus::Pick => "j/k move · enter or 1-9 pick · esc back",
+        Focus::Pick => "j/k or ctrl+n/p move · enter or 1-9 pick · esc back",
         Focus::Command => "",
-        Focus::Queue => "j/k move · s or enter steer it in now · d drop · e edit · esc back",
+        Focus::Queue => "j/k or ctrl+n/p move · s or enter steer it in now · d drop · e edit · esc back",
         Focus::Chat if app.zoom => "z back to the block · j/k scroll · h/l other chat · space n/p blocks · i write · ? help",
         Focus::Chat if panes > 1 => "j/k scroll · h/l other chat, then the next block · space n/p blocks · ] [ sub chats · i write · z full screen · ? help",
         Focus::Chat => "j/k scroll · h/l other block · space n/p blocks · ] [ sub chats · i write · z full screen · ? help",

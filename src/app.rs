@@ -1640,6 +1640,12 @@ impl App {
         if self.history.is_some() {
             return self.key_history(key, ctrl);
         }
+        let in_list = matches!(self.focus, Focus::NewChat | Focus::Pick | Focus::Answer | Focus::Queue);
+        let (key, ctrl) = match key.code {
+            KeyCode::Char('n') if ctrl && in_list => (KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), false),
+            KeyCode::Char('p') if ctrl && in_list => (KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), false),
+            _ => (key, ctrl),
+        };
         if ctrl && key.code == KeyCode::Char('c') {
             self.help = false;
             self.pending_z = false;
