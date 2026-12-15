@@ -47,7 +47,7 @@ fn state_word(seat: &Seat) -> &'static str {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    if app.rail {
+    if app.rail && !app.zoom {
         let rail_width = if area.width < 90 { 28 } else { 34 };
         let [rail, main] = Layout::horizontal([Constraint::Length(rail_width), Constraint::Min(20)]).areas(area);
         draw_rail(f, app, rail);
@@ -1074,7 +1074,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("ctrl+u / ctrl+d  wheel", "scroll the chat, even while writing"),
         ("g / G", "top / follow the end"),
         ("l / h  tab", "move between the chats of the block"),
-        ("z", "only this chat / the whole block"),
+        ("z", "full screen for this chat, z again to go back"),
         ("\\", "hide or show the list"),
         ("esc", "back to the list"),
         ("t", "show or fold tools"),

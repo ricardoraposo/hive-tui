@@ -44,7 +44,7 @@ pub const COMMANDS: [(&str, &str); 24] = [
     ("agents", "agents of the chat in focus"),
     ("stop", "stop the turn of the chat in focus"),
     ("queue", "the queue of the chat in focus"),
-    ("zoom", "only this chat / the whole block"),
+    ("zoom", "full screen for this chat, again to go back"),
     ("list", "hide or show the list of chats"),
     ("tools", "show or fold tool calls"),
     ("find", "find a chat: :find backoffice"),
