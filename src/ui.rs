@@ -1006,9 +1006,10 @@ fn draw_hints(f: &mut Frame, app: &App, hints: Rect, panes: usize) {
         Focus::Pick => "j/k move · enter or 1-9 pick · esc back",
         Focus::Command => "",
         Focus::Queue => "j/k move · s or enter steer it in now · d drop · e edit · esc back",
-        Focus::Chat if panes > 1 => "j/k blocks · h/l or tab other chat · ] [ sub chats · ctrl+u/d scroll · i write · space leader · z zoom · ? help",
-        Focus::Chat => "j/k blocks · ] [ sub chats · ctrl+u/d scroll · i write · space leader · z block · ? help",
-        Focus::Rail => "j/k blocks · click a chat · ] [ sub chats · i write · space leader · n needs you · / find · : commands · ? help · :q close",
+        Focus::Chat if app.zoom => "z back to the block · j/k scroll · h/l other chat · space n/p blocks · i write · ? help",
+        Focus::Chat if panes > 1 => "j/k scroll · h/l other chat, then the next block · space n/p blocks · ] [ sub chats · i write · z full screen · ? help",
+        Focus::Chat => "j/k scroll · h/l other block · space n/p blocks · ] [ sub chats · i write · z full screen · ? help",
+        Focus::Rail => "click a chat · j/k scroll · space n/p blocks · i write · space leader · / find · : commands · ? help · :q close",
     };
     let hint = render::clip(hint, (hints.width as usize).saturating_sub(2));
     let mut spans = vec![Span::styled(format!(" {hint}"), Style::default().fg(DIM))];
@@ -1052,7 +1053,9 @@ fn wrap_chars(text: &str, width: usize) -> Vec<String> {
 fn draw_help(f: &mut Frame, area: Rect) {
     let rows = [
         ("chats", ""),
-        ("j / k", "next / previous block (the list is for watching; click a chat)"),
+        ("j / k", "scroll the chat one line"),
+        ("h / l", "other chat of the block; past the edge, the block beside"),
+        ("space n / space p", "next / previous block (the list is for watching; click a chat)"),
         ("ctrl+n / ctrl+p", "next / previous chat, from anywhere"),
         ("1-9", "jump to block"),
         ("] / [", "next / previous sub chat of this family (it opens beside the block)"),
@@ -1073,7 +1076,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("q", "the queue: steer in, drop or edit"),
         ("ctrl+u / ctrl+d  wheel", "scroll the chat, even while writing"),
         ("g / G", "top / follow the end"),
-        ("l / h  tab", "move between the chats of the block"),
+        ("tab", "next chat of the block, going round"),
         ("z", "full screen for this chat, z again to go back"),
         ("\\", "hide or show the list"),
         ("esc", "back to the list"),

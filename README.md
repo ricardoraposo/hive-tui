@@ -15,9 +15,10 @@ cargo run --release -- --list
 
 ## Keys
 
-`j/k` move between blocks; the list has no cursor of its own, it is for
-watching the chats, and a click picks one. `h/l` or `tab` move between the chats
-of a block. The chat scrolls with `ctrl+u/d` and the mouse wheel.
+`j/k` scroll the chat one line, and `ctrl+u/d` half a page. `h/l` move between
+the chats of a block; past the first or the last one they go to the block beside.
+`space n` and `space p` go to the next and previous block. The list has no cursor
+of its own, it is for watching the chats, and a click picks one.
 
 Like the app, a chat opened by another chat sits under it in the list (the
 session's `by`). Sub chats the app marked settled fold into `› N settled`; a
@@ -28,7 +29,9 @@ block and have no parent go to `outside blocks`.
 
 | key | does |
 | --- | --- |
-| `j` / `k` | next / previous block |
+| `j` / `k` | scroll the chat one line |
+| `h` / `l` | other chat of the block; past the edge, the block beside |
+| `space n` / `space p` | next / previous block |
 | click in the list, `ctrl+n` / `ctrl+p` | pick a chat / next or previous chat |
 | `1`-`9` | jump to a block |
 | `n` | next chat that needs you |
@@ -57,7 +60,7 @@ A chat outside any block opens alone. When the block has more chats than fit the
 
 ## New chat
 
-`:new` (or `space n`) opens a panel in the block you are on, like the app's
+`:new` (or `space N`) opens a panel in the block you are on, like the app's
 New chat. `tab` moves between provider, model, effort and the prompt; `j/k`
 picks. `enter` opens the chat with `structured: true`, like the app does.
 `ctrl+v` adds an image to the first message. `esc` drops the panel.
@@ -137,7 +140,7 @@ The map lives in `src/leader.rs`.
 | --- | --- |
 | `:q` | closes the hive tui; `:q!`, `:qa`, `:wq`, `:x` and the keys `ZZ` / `ZQ` too. Nothing else closes it: `ctrl+c` only leaves what you are in |
 | `:close` | closes the chat in focus after a `y`, like the app's close; `:close!` skips the question |
-| `:new [prompt]` | opens the new chat panel (also `space n`) |
+| `:new [prompt]` | opens the new chat panel (also `space N`) |
 | `:block 2` | goes to a block |
 | `:usage`, `:providers`, `:chats` | switch the screen |
 | `:mode smart` / `queue` / `steer` | what a message does while a turn runs |

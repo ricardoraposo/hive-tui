@@ -1,9 +1,11 @@
 pub const KEYS: &[(&str, &str, &str)] = &[
     (" ", "find a chat", "@find"),
     (":", "command line", "@command"),
-    ("n", "new chat panel", "@new"),
+    ("n", "next block", "@block+"),
+    ("p", "previous block", "@block-"),
+    ("N", "new chat panel", "@new"),
     ("u", "usage and limits", "usage"),
-    ("p", "providers", "providers"),
+    ("P", "providers", "providers"),
     ("q", "queue of this chat", "queue"),
     ("x", "close this chat", "close"),
     ("z", "full screen for this chat / back", "zoom"),

@@ -529,10 +529,15 @@ impl App {
         let next = at + delta;
         if next < 0 && !wrap {
             self.focus = Focus::Chat;
+            self.step_block(-1);
+            if let Some(last) = self.panes().last().cloned() {
+                self.switch_to(Some(last));
+            }
             return;
         }
         if next >= panes.len() as isize && !wrap {
-            return;
+            self.focus = Focus::Chat;
+            return self.step_block(1);
         }
         let next = next.rem_euclid(panes.len().max(1) as isize) as usize;
         if let Some(name) = panes.get(next).cloned() {
@@ -2082,8 +2087,8 @@ impl App {
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('v') | KeyCode::Char('V') if self.focus == Focus::Chat => self.start_visual(),
             KeyCode::Char('o') => self.open_viewer(None),
-            KeyCode::Char('j') | KeyCode::Down => self.step_block(1),
-            KeyCode::Char('k') | KeyCode::Up => self.step_block(-1),
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_by(-1),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_by(1),
             KeyCode::PageDown => self.scroll_by(-15),
             KeyCode::PageUp => self.scroll_by(15),
             KeyCode::Char('G') | KeyCode::End => self.scroll_to(0),
