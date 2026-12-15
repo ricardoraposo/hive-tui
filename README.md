@@ -39,6 +39,8 @@ block and have no parent go to `outside blocks`.
 | `/` | find a chat |
 | `i`, `enter` | write to the open chat (`enter` answers a pending question) |
 | `a` | answer the pending question |
+
+When a question is open, `j`/`k` move, `1`-`9` or `enter` pick one option, and `space` or `1`-`9` mark several when the question takes many (`[x]`). `o` writes your own answer to that question, and `ctrl+v` attaches a clipboard image to it. With more than one question, `h`/`l` go between them and a review step lists every answer before `enter` sends them. `i` writes a normal message instead, which drops the question and goes as the answer.
 | `x` `x`, `ctrl+c` | stop the open chat's turn |
 | `ctrl+d` / `ctrl+u`, wheel, `g` / `G` | scroll, top, follow the end |
 | `l`, `tab` | from the list, go into the block |

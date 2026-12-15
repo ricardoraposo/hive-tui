@@ -62,6 +62,7 @@ pub enum Outcome {
     Shell(Value),
     Sent,
     Attached(Vec<String>),
+    AnswerFiles(String, usize, Vec<String>),
 }
 
 pub fn native_of(text: &str) -> Option<(String, String)> {

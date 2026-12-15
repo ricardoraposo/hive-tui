@@ -18,6 +18,7 @@ pub struct Question {
     pub header: String,
     pub question: String,
     pub options: Vec<Choice>,
+    pub multi: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -34,6 +35,7 @@ pub enum Item {
     Note { text: String },
     TurnEnd { ms: u64, error: bool },
     Asked { pending: Pending },
+    Answered { pairs: Vec<(String, String)> },
     Shell { command: String, output: String, code: Option<i64>, error: String, ms: u64, quiet: bool },
     Info { title: String, lines: Vec<String> },
     Image { path: String, caption: String },
@@ -46,7 +48,7 @@ pub fn final_replies(items: &[Item]) -> std::collections::HashSet<usize> {
         match item {
             Item::Reply { .. } => since_tool.push(i),
             Item::TurnEnd { .. } => finals.extend(since_tool.drain(..)),
-            Item::Tool { .. } | Item::Said { .. } | Item::Shell { .. } | Item::Asked { .. } => since_tool.clear(),
+            Item::Tool { .. } | Item::Said { .. } | Item::Shell { .. } | Item::Asked { .. } | Item::Answered { .. } => since_tool.clear(),
             _ => {}
         }
     }
@@ -128,6 +130,7 @@ fn pending_of(event: &Value) -> Pending {
                 .map(|q| Question {
                     header: q.get("header").and_then(Value::as_str).unwrap_or("").to_string(),
                     question: q.get("question").and_then(Value::as_str).unwrap_or("").to_string(),
+                    multi: q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false),
                     options: q
                         .get("options")
                         .and_then(Value::as_array)
@@ -469,6 +472,25 @@ impl Transcript {
                 }
                 "question_answered" | "question_dismissed" | "question_failed" => {
                     let id = event.get("id").and_then(Value::as_str).unwrap_or("");
+                    let asked = self.items.iter().rev().find_map(|i| match i {
+                        Item::Asked { pending } if pending.id == id || id.is_empty() => Some(pending.clone()),
+                        _ => None,
+                    });
+                    match subtype {
+                        "question_answered" => {
+                            let answers = event.get("answers").cloned().unwrap_or(Value::Null);
+                            let pairs = match asked {
+                                Some(p) => p.questions.iter().map(|q| (if q.header.is_empty() { q.question.clone() } else { q.header.clone() }, crate::answer::said_of(&answers[&q.question]))).collect(),
+                                None => answers.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), crate::answer::said_of(v))).collect(),
+                            };
+                            self.items.push(Item::Answered { pairs });
+                        }
+                        "question_dismissed" => self.items.push(Item::Note { text: "question dropped: the message went as the answer".into() }),
+                        _ => {
+                            let why = event.get("error").and_then(Value::as_str).unwrap_or("unknown error");
+                            self.items.push(Item::Note { text: format!("the answer did not land: {why}") });
+                        }
+                    }
                     if self.pending.as_ref().is_some_and(|p| p.id == id || id.is_empty()) {
                         self.pending = None;
                     }
@@ -665,10 +687,11 @@ mod tests {
         file.write_all(b"ms\":1500,\"is_error\":false}\n").unwrap();
         file.write_all(line(serde_json::json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"m2"}}})).as_bytes()).unwrap();
         file.write_all(line(serde_json::json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"typing"}}})).as_bytes()).unwrap();
-        file.write_all(line(serde_json::json!({"type":"driver","subtype":"question_answered","id":"q1"})).as_bytes()).unwrap();
+        file.write_all(line(serde_json::json!({"type":"driver","subtype":"question_answered","id":"q1","answers":{"Pick?":"B"}})).as_bytes()).unwrap();
         file.flush().unwrap();
         assert!(t.poll());
-        assert!(matches!(t.items.last(), Some(Item::TurnEnd { ms: 1500, error: false })));
+        assert!(matches!(&t.items[t.items.len() - 2], Item::TurnEnd { ms: 1500, error: false }));
+        assert!(matches!(t.items.last(), Some(Item::Answered { pairs }) if pairs == &vec![("Pick".to_string(), "B".to_string())]));
         assert_eq!(t.live, "typing");
         assert!(t.pending.is_none());
         file.write_all(line(serde_json::json!({"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"typing done"}]}})).as_bytes()).unwrap();

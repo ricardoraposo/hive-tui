@@ -161,7 +161,7 @@ pub fn interrupt(name: &str, place: &str) -> Result<(), String> {
     command(name, place, json!({ "type": "interrupt", "sent": now_ms() })).map(|_| ())
 }
 
-pub fn answer(name: &str, place: &str, id: &str, answers: &BTreeMap<String, String>) -> Result<(), String> {
+pub fn answer(name: &str, place: &str, id: &str, answers: &BTreeMap<String, Value>) -> Result<(), String> {
     command(name, place, json!({ "type": "answer", "id": id, "answers": answers })).map(|_| ())
 }
 

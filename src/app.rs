@@ -7,7 +7,7 @@ use crate::transcript::{Item, shell_item};
 use crate::transcript::Transcript;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::text::Line;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -90,12 +90,7 @@ pub struct ContextUse {
     pub at: Instant,
 }
 
-#[derive(Default)]
-pub struct Answering {
-    pub question: usize,
-    pub cursor: usize,
-    pub chosen: BTreeMap<String, String>,
-}
+pub use crate::answer::Answering;
 
 pub struct Viewer {
     pub paths: Vec<String>,
@@ -1051,6 +1046,13 @@ impl App {
         };
         match outcome {
             Outcome::Sent => {}
+            Outcome::AnswerFiles(id, at, paths) => {
+                if self.answering.id == id {
+                    if let Some(files) = self.answering.files.get_mut(at) {
+                        files.extend(paths);
+                    }
+                }
+            }
             Outcome::Attached(paths) => {
                 let list = self.attached.entry(name.clone()).or_default();
                 let mut marks = Vec::new();
@@ -1672,24 +1674,60 @@ impl App {
         });
     }
 
-    fn pick(&mut self, option: usize) {
-        let Some(pending) = self.transcript().and_then(|t| t.pending.clone()) else { return };
-        let Some(question) = pending.questions.get(self.answering.question) else { return };
-        let Some(choice) = question.options.get(option) else { return };
-        self.answering.chosen.insert(question.question.clone(), choice.label.clone());
-        self.answering.question += 1;
-        self.answering.cursor = 0;
-        if self.answering.question < pending.questions.len() {
-            return;
+    pub fn asking(&self) -> Option<crate::transcript::Pending> {
+        self.transcript().and_then(|t| t.pending.clone())
+    }
+
+    pub fn answer_hint(&self) -> &'static str {
+        let Some(p) = self.asking() else { return "" };
+        let a = &self.answering;
+        if a.id == p.id && a.writing {
+            return "type your answer · enter save · ctrl+v image · ctrl+u clear · esc back to the options";
         }
+        if a.id == p.id && a.reviewing(&p) {
+            return "enter send · 1-9 change that answer · h back · i write a message instead · esc leave";
+        }
+        let more = if p.questions.len() > 1 { " · h/l other question" } else { "" };
+        match p.questions.get(a.step).is_some_and(|q| q.multi) {
+            true if more.is_empty() => "j/k move · space or 1-9 mark · enter confirm · o own answer · i write a message instead · esc leave",
+            true => "j/k move · space or 1-9 mark · enter confirm · h/l other question · o own answer · i message instead · esc leave",
+            false if more.is_empty() => "j/k move · 1-9 or enter pick · o own answer · i write a message instead · esc leave",
+            false => "j/k move · 1-9 or enter pick · h/l other question · o own answer · i message instead · esc leave",
+        }
+    }
+
+    fn advance(&mut self, p: &crate::transcript::Pending) {
+        if p.questions.len() == 1 {
+            return self.send_answers(p);
+        }
+        let next = self.answering.next_stop(p);
+        self.answering.go(p, next);
+    }
+
+    fn send_answers(&mut self, p: &crate::transcript::Pending) {
+        if let Some(gap) = self.answering.missing(p) {
+            self.answering.go(p, gap);
+            return self.say("this question has no answer yet", true);
+        }
+        let chosen = self.answering.answers(p);
         let name = self.selected.clone().unwrap_or_default();
-        let chosen = std::mem::take(&mut self.answering.chosen);
         self.answering = Answering::default();
         self.focus = Focus::Chat;
         let place = self.seat(&name).map(|s| s.place.clone()).unwrap_or_default();
-        let (n, id) = (name.clone(), pending.id.clone());
+        let (n, id) = (name.clone(), p.id.clone());
         self.launch(&name, "answering".into(), None, move || match seat::answer(&n, &place, &id, &chosen) {
             Ok(()) => Outcome::Note("answer sent".into()),
+            Err(e) => Outcome::Error(e),
+        });
+    }
+
+    fn attach_to_answer(&mut self) {
+        let Some(name) = self.selected.clone() else { return };
+        let place = self.seat(&name).map(|s| s.place.clone()).unwrap_or_default();
+        let (id, at) = (self.answering.id.clone(), self.answering.step);
+        let n = name.clone();
+        self.launch(&name, "pasting the image".into(), None, move || match crate::paste::attach_clipboard(&n, &place) {
+            Ok(path) => Outcome::AnswerFiles(id, at, vec![path]),
             Err(e) => Outcome::Error(e),
         });
     }
@@ -2053,26 +2091,84 @@ impl App {
     }
 
     fn key_answer(&mut self, key: KeyEvent) {
-        let options = self
-            .transcript()
-            .and_then(|t| t.pending.as_ref())
-            .and_then(|p| p.questions.get(self.answering.question))
-            .map(|q| q.options.len())
-            .unwrap_or(0);
+        let Some(p) = self.asking() else {
+            self.focus = Focus::Chat;
+            return;
+        };
+        self.answering.fit(&p);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let n = p.questions.len();
+        let step = self.answering.step;
+        if self.answering.writing {
+            match key.code {
+                KeyCode::Esc => self.answering.writing = false,
+                KeyCode::Enter => {
+                    self.answering.writing = false;
+                    if !self.answering.typed[step].trim().is_empty() || !self.answering.files[step].is_empty() {
+                        self.answering.picked[step].clear();
+                        self.advance(&p);
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.answering.typed[step].pop();
+                }
+                KeyCode::Char('u') if ctrl => self.answering.typed[step].clear(),
+                KeyCode::Char('v') if ctrl => self.attach_to_answer(),
+                KeyCode::Char(c) if !ctrl => self.answering.typed[step].push(c),
+                _ => {}
+            }
+            return;
+        }
+        if key.code == KeyCode::Esc {
+            self.focus = Focus::Chat;
+            return;
+        }
+        if key.code == KeyCode::Char('i') {
+            self.focus = Focus::Input;
+            return self.say("write a message: it drops the question and goes as the answer", false);
+        }
+        if self.answering.reviewing(&p) {
+            match key.code {
+                KeyCode::Enter => self.send_answers(&p),
+                KeyCode::Char('h') | KeyCode::Left | KeyCode::BackTab | KeyCode::Char('k') | KeyCode::Up => self.answering.go(&p, n - 1),
+                KeyCode::Char(c) if c.is_ascii_digit() && c != '0' && (c as usize - '1' as usize) < n => self.answering.go(&p, c as usize - '1' as usize),
+                _ => {}
+            }
+            return;
+        }
+        let Some(q) = p.questions.get(step) else { return };
+        let options = q.options.len();
+        let cursor = self.answering.cursor;
         match key.code {
-            KeyCode::Esc => {
-                self.answering = Answering::default();
-                self.focus = Focus::Chat;
+            KeyCode::Char('j') | KeyCode::Down if options > 0 => self.answering.cursor = (cursor + 1) % options,
+            KeyCode::Char('k') | KeyCode::Up if options > 0 => self.answering.cursor = (cursor + options - 1) % options,
+            KeyCode::Char('l') | KeyCode::Right | KeyCode::Tab if n > 1 => self.answering.go(&p, step + 1),
+            KeyCode::Char('h') | KeyCode::Left | KeyCode::BackTab if step > 0 => self.answering.go(&p, step - 1),
+            KeyCode::Char('o') => self.answering.writing = true,
+            KeyCode::Char('v') if ctrl => {
+                self.answering.writing = true;
+                self.attach_to_answer();
             }
-            KeyCode::Char('j') | KeyCode::Down if options > 0 => self.answering.cursor = (self.answering.cursor + 1) % options,
-            KeyCode::Char('k') | KeyCode::Up if options > 0 => self.answering.cursor = (self.answering.cursor + options - 1) % options,
-            KeyCode::Enter => self.pick(self.answering.cursor),
-            KeyCode::Char('o') => {
-                self.answering = Answering::default();
-                self.focus = Focus::Input;
-                self.say("write your own answer and press enter", false);
+            KeyCode::Char(' ') if q.multi => self.answering.toggle(&p, cursor),
+            KeyCode::Char(c) if q.multi && c.is_ascii_digit() && c != '0' => self.answering.toggle(&p, c as usize - '1' as usize),
+            KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+                if self.answering.choose(&p, c as usize - '1' as usize) {
+                    self.advance(&p);
+                }
             }
-            KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => self.pick(c as usize - '1' as usize),
+            KeyCode::Enter if q.multi => {
+                if !self.answering.done(&p, step) {
+                    self.answering.toggle(&p, cursor);
+                }
+                self.advance(&p);
+            }
+            KeyCode::Enter => {
+                if options == 0 {
+                    self.answering.writing = true;
+                } else if self.answering.choose(&p, cursor) {
+                    self.advance(&p);
+                }
+            }
             _ => {}
         }
     }

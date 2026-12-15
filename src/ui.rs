@@ -582,6 +582,16 @@ fn transcript_lines(t: &Transcript, width: usize, room: u16, show_tools: bool, i
                     out.push(Line::styled(format!("    {}", render::clip(l, width.saturating_sub(5))), Style::default().fg(Color::Rgb(170, 175, 186))));
                 }
             }
+            Item::Answered { pairs } => {
+                for (head, said) in pairs {
+                    out.extend(render::wrap(
+                        vec![(format!("{head}: "), Style::default().fg(DIM)), (said.clone(), Style::default().fg(DONE))],
+                        width,
+                        Span::styled("    ↳ ", Style::default().fg(DONE)),
+                        Span::raw("      "),
+                    ));
+                }
+            }
             Item::Asked { pending } => {
                 for q in &pending.questions {
                     out.push(Line::from(""));
@@ -768,7 +778,7 @@ fn draw_pane(f: &mut Frame, app: &mut App, name: &str, area: Rect) {
         app.picker.as_ref().map(|p| p.rows.len() as u16 * 2 + 2).unwrap_or(0).min(inner.height / 2)
     } else {
         match (&pending, answering) {
-        (Some(p), true) => p.questions.get(app.answering.question).map(|q| q.options.len() as u16 * 2 + 4).unwrap_or(0).min(inner.height / 2),
+        (Some(p), true) => (answer_card(app, p, inner.width as usize).1.len() as u16 + 1).min(inner.height * 2 / 3),
         (Some(_), false) => 1,
         _ => 0,
         }
@@ -931,28 +941,14 @@ fn draw_pane(f: &mut Frame, app: &mut App, name: &str, area: Rect) {
         }
     } else if let Some(p) = pending {
         if answering {
-            if let Some(q) = p.questions.get(app.answering.question) {
-                let title = format!(" {}/{} · {} ", app.answering.question + 1, p.questions.len(), q.header);
-                let block = Block::default().borders(Borders::TOP).border_style(Style::default().fg(ACCENT)).title(Span::styled(title, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
-                let qin = block.inner(question);
-                f.render_widget(Clear, question);
-                f.render_widget(block, question);
-                let w = qin.width as usize;
-                let mut qlines = render::wrap(vec![(q.question.clone(), Style::default().add_modifier(Modifier::BOLD))], w, Span::raw(" "), Span::raw(" "));
-                for (i, o) in q.options.iter().enumerate() {
-                    let here = i == app.answering.cursor;
-                    let style = if here { Style::default().bg(SELECTED).add_modifier(Modifier::BOLD) } else { Style::default() };
-                    qlines.push(Line::from(vec![
-                        Span::styled(if here { " ▸ " } else { "   " }, Style::default().fg(ACCENT)),
-                        Span::styled(format!("{}. ", i + 1), Style::default().fg(DIM)),
-                        Span::styled(render::clip(&o.label, w.saturating_sub(7)), style),
-                    ]));
-                    if !o.description.is_empty() {
-                        qlines.push(Line::styled(format!("      {}", render::clip(&o.description, w.saturating_sub(7))), Style::default().fg(DIM)));
-                    }
-                }
-                f.render_widget(Paragraph::new(qlines), qin);
-            }
+            let (title, qlines) = answer_card(app, &p, question.width as usize);
+            let block = Block::default().borders(Borders::TOP).border_style(Style::default().fg(ACCENT)).title(Span::styled(title, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
+            let qin = block.inner(question);
+            f.render_widget(Clear, question);
+            f.render_widget(block, question);
+            let focus = qlines.iter().position(|l| l.spans.first().is_some_and(|s| s.content.contains('▸'))).unwrap_or(0);
+            let skip = (focus + 2).saturating_sub(qin.height as usize);
+            f.render_widget(Paragraph::new(qlines.into_iter().skip(skip).collect::<Vec<_>>()), qin);
         } else {
             let n = p.questions.len();
             let text = if n == 1 { " ? a question waits · a to answer ".to_string() } else { format!(" ? {n} questions wait · a to answer ") };
@@ -1044,11 +1040,98 @@ fn draw_pane(f: &mut Frame, app: &mut App, name: &str, area: Rect) {
     }
 }
 
+fn answer_card(app: &App, p: &crate::transcript::Pending, width: usize) -> (String, Vec<Line<'static>>) {
+    let fresh;
+    let a = if app.answering.id == p.id {
+        &app.answering
+    } else {
+        fresh = {
+            let mut one = crate::answer::Answering::default();
+            one.fit(p);
+            one
+        };
+        &fresh
+    };
+    let n = p.questions.len();
+    let w = width.max(10);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if n > 1 {
+        let mut steps = vec![Span::raw(" ")];
+        for (i, q) in p.questions.iter().enumerate() {
+            let here = i == a.step;
+            let mark = if a.done(p, i) { "✓" } else { "·" };
+            let style = if here { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else if a.done(p, i) { Style::default().fg(DONE) } else { Style::default().fg(DIM) };
+            steps.push(Span::styled(format!("{mark} {} ", render::clip(&q.header, 18)), style));
+            steps.push(Span::styled("  ", Style::default()));
+        }
+        let style = if a.reviewing(p) { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default().fg(DIM) };
+        steps.push(Span::styled("review", style));
+        lines.push(Line::from(steps));
+        lines.push(Line::from(""));
+    }
+    if a.reviewing(p) {
+        for (i, q) in p.questions.iter().enumerate() {
+            let said = a.said(p, i);
+            let (said, style) = if said.is_empty() { ("no answer yet".to_string(), Style::default().fg(NEEDS)) } else { (said, Style::default().fg(DONE)) };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {}. ", i + 1), Style::default().fg(DIM)),
+                Span::styled(render::clip(if q.header.trim().is_empty() { &q.question } else { &q.header }, w.saturating_sub(5)), Style::default().add_modifier(Modifier::BOLD)),
+            ]));
+            lines.extend(render::wrap(vec![(said, style)], w, Span::raw("    ↳ "), Span::raw("      ")));
+        }
+        return (" review · enter sends the answers ".to_string(), lines);
+    }
+    let Some(q) = p.questions.get(a.step) else { return (String::new(), lines) };
+    let many = if q.multi { " · pick as many as you like" } else { "" };
+    let title = if n > 1 { format!(" {}/{n} · {}{many} ", a.step + 1, q.header) } else { format!(" {}{many} ", q.header) };
+    lines.extend(render::markdown(&q.question, w, " ", Style::default().add_modifier(Modifier::BOLD)));
+    let typed = a.typed.get(a.step).cloned().unwrap_or_default();
+    let own = !typed.trim().is_empty();
+    for (i, o) in q.options.iter().enumerate() {
+        let here = i == a.cursor && !a.writing;
+        let on = !own && a.picked.get(a.step).is_some_and(|v| v.contains(&i));
+        let style = if here { Style::default().bg(SELECTED).add_modifier(Modifier::BOLD) } else { Style::default() };
+        let mut spans = vec![Span::styled(if here { " ▸ " } else { "   " }, Style::default().fg(ACCENT)), Span::styled(format!("{}. ", i + 1), Style::default().fg(DIM))];
+        let box_ = match (q.multi, on) {
+            (true, true) => "[x] ",
+            (true, false) => "[ ] ",
+            (false, true) => "(•) ",
+            (false, false) => "( ) ",
+        };
+        spans.push(Span::styled(box_, Style::default().fg(if on { DONE } else { DIM }).add_modifier(Modifier::BOLD)));
+        spans.push(Span::styled(render::clip(&o.label, w.saturating_sub(11)), style));
+        lines.push(Line::from(spans));
+        if !o.description.is_empty() && o.description != o.label {
+            lines.extend(render::wrap(vec![(o.description.clone(), Style::default().fg(DIM))], w, Span::raw("          "), Span::raw("          ")));
+        }
+    }
+    let files = a.files.get(a.step).map_or(0, Vec::len);
+    if a.writing || own || files > 0 {
+        let lead = if a.writing { " ▸ " } else { "   " };
+        let mut spans = vec![Span::styled(lead, Style::default().fg(ACCENT)), Span::styled("✎ ", Style::default().fg(if own { DONE } else { DIM }))];
+        if typed.is_empty() && a.writing {
+            spans.push(Span::styled("your own answer…", Style::default().fg(DIM)));
+        } else {
+            spans.push(Span::styled(render::clip(&typed.split_whitespace().collect::<Vec<_>>().join(" "), w.saturating_sub(8)), Style::default().add_modifier(Modifier::BOLD)));
+        }
+        if a.writing {
+            spans.push(Span::styled("▏", Style::default().fg(ACCENT)));
+        }
+        lines.push(Line::from(spans));
+        if files > 0 {
+            lines.push(Line::styled(format!("     + {files} image{} attached", if files == 1 { "" } else { "s" }), Style::default().fg(DIM)));
+        }
+    } else {
+        lines.push(Line::styled("   o your own answer", Style::default().fg(QUIET)));
+    }
+    (title, lines)
+}
+
 fn draw_hints(f: &mut Frame, app: &App, hints: Rect, panes: usize) {
     let hint = match app.focus {
         Focus::NewChat => "tab next field · j/k or ctrl+n/p choose · enter opens the chat · shift+enter new line · ctrl+c clear · ctrl+v image · esc cancels",
         Focus::Input => "enter send · shift+enter new line · ctrl+c clear (empty: stop) · ctrl+u/d scroll · ctrl+v image · ctrl+s steer in now · / commands · esc back",
-        Focus::Answer => "j/k or ctrl+n/p move · 1-9 or enter pick · o own answer · esc back",
+        Focus::Answer => app.answer_hint(),
         Focus::Filter => "type to find · ↑↓ move · enter open it and show every chat again · esc cancel",
         Focus::Pick => "j/k or ctrl+n/p move · enter or 1-9 pick · esc back",
         Focus::Command => "",
