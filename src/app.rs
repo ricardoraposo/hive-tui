@@ -79,6 +79,13 @@ pub enum Msg {
     Models(String, Result<Vec<crate::newchat::Model>, String>),
     BlockSize(usize),
     History(Result<Vec<crate::history::Entry>, String>),
+    Context(String, usize, Option<f64>),
+}
+
+pub struct ContextUse {
+    pub pct: Option<f64>,
+    pub turns: usize,
+    pub at: Instant,
 }
 
 #[derive(Default)]
@@ -138,6 +145,8 @@ pub struct App {
     pub links_dirty: bool,
     pub pressed_link: Option<String>,
     pub history: Option<crate::history::History>,
+    pub context: HashMap<String, ContextUse>,
+    pub context_asking: std::collections::HashSet<String>,
     pub depth: HashMap<String, usize>,
     pub settled_open: std::collections::HashSet<String>,
     pub awaiting: Option<(std::collections::HashSet<String>, String, Instant, String)>,
@@ -224,6 +233,8 @@ impl App {
             links_dirty: false,
             pressed_link: None,
             history: None,
+            context: HashMap::new(),
+            context_asking: std::collections::HashSet::new(),
             depth: HashMap::new(),
             settled_open: std::collections::HashSet::new(),
             awaiting: None,
@@ -315,6 +326,10 @@ impl App {
                 }
             }
             Msg::BlockSize(n) => self.block_size = n,
+            Msg::Context(name, turns, pct) => {
+                self.context_asking.remove(&name);
+                self.context.insert(name, ContextUse { pct, turns, at: Instant::now() });
+            }
             Msg::History(found) => {
                 if let Some(h) = self.history.as_mut() {
                     h.loading = false;
@@ -384,6 +399,7 @@ impl App {
                 self.idle_queue.remove(&name);
             }
         }
+        self.ask_context();
         if self.focus == Focus::Queue && self.transcript().is_none_or(|t| t.queued.is_empty()) {
             self.focus = Focus::Chat;
         }
@@ -665,6 +681,34 @@ impl App {
             Some(n) => Msg::BlockSize(n),
             None => Msg::BlockSize(4),
         });
+    }
+
+    fn ask_context(&mut self) {
+        for name in self.panes() {
+            if self.context_asking.contains(&name) {
+                continue;
+            }
+            let Some(seat) = self.seat(&name).cloned() else { continue };
+            if seat.working() {
+                continue;
+            }
+            let turns = self.transcripts.get(&name).map(|t| t.items.iter().filter(|i| matches!(i, crate::transcript::Item::TurnEnd { .. })).count()).unwrap_or(0);
+            let stale = match self.context.get(&name) {
+                None => true,
+                Some(c) => c.turns != turns || c.at.elapsed() > Duration::from_secs(120),
+            };
+            if !stale {
+                continue;
+            }
+            self.context_asking.insert(name.clone());
+            let place = seat.place.clone();
+            self.spawn_fetch(move || {
+                let pct = crate::seat::control(&name, &place, "context", serde_json::Value::Null)
+                    .ok()
+                    .and_then(|d| d.get("percentage").and_then(serde_json::Value::as_f64));
+                Msg::Context(name, turns, pct)
+            });
+        }
     }
 
     fn target_block(&self) -> String {

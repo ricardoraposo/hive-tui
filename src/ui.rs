@@ -720,7 +720,11 @@ fn draw_pane(f: &mut Frame, app: &mut App, name: &str, area: Rect) {
         Span::styled(render::clip(seat.label(), room.saturating_sub(2)), title_style),
         Span::raw(" "),
     ]);
-    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::default().fg(border)).title(title);
+    let mut block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::default().fg(border)).title(title);
+    if let Some(pct) = app.context.get(name).and_then(|c| c.pct) {
+        let color = if pct >= 85.0 { NEEDS } else if pct >= 60.0 { WORKING } else { DIM };
+        block = block.title_top(Line::from(Span::styled(format!(" {}% ", pct.round() as u64), Style::default().fg(color))).right_aligned());
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
     let width = inner.width as usize;
