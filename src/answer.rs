@@ -9,6 +9,7 @@ pub struct Answering {
     pub cursor: usize,
     pub picked: Vec<Vec<usize>>,
     pub typed: Vec<String>,
+    pub carets: Vec<usize>,
     pub files: Vec<Vec<String>>,
     pub writing: bool,
 }
@@ -24,7 +25,7 @@ impl Answering {
         if self.id == p.id && self.picked.len() == n {
             return;
         }
-        *self = Answering { id: p.id.clone(), picked: vec![Vec::new(); n], typed: vec![String::new(); n], files: vec![Vec::new(); n], ..Default::default() };
+        *self = Answering { id: p.id.clone(), picked: vec![Vec::new(); n], typed: vec![String::new(); n], carets: vec![0; n], files: vec![Vec::new(); n], ..Default::default() };
     }
 
     pub fn reviewing(&self, p: &Pending) -> bool {

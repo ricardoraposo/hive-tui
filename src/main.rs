@@ -2,6 +2,7 @@ mod answer;
 mod api;
 mod app;
 mod blocks;
+mod caret;
 mod paths;
 mod render;
 mod commands;
@@ -107,6 +108,9 @@ fn main() {
     let _ = stdout().flush();
     let mut app = App::new();
     app.tx = Some(tx);
+    if let Ok((w, _)) = ratatui::crossterm::terminal::size() {
+        app.set_width(w);
+    }
     app.images = images::Images::detect();
     if app.images.on() {
         app.say(format!("images on: {}", app.images.kind), false);
@@ -116,6 +120,9 @@ fn main() {
         loop {
             while let Ok(msg) = rx.try_recv() {
                 app.on_msg(msg);
+            }
+            if let Ok((w, _)) = ratatui::crossterm::terminal::size() {
+                app.set_width(w);
             }
             app.on_tick();
             terminal.draw(|f| ui::draw(f, &mut app))?;
@@ -132,6 +139,7 @@ fn main() {
                         Event::Key(key) if key.kind != KeyEventKind::Release => app.on_key(key),
                         Event::Paste(text) => app.on_paste(text),
                         Event::Mouse(m) => app.on_mouse(m),
+                        Event::Resize(w, _) => app.set_width(w),
                         _ => {}
                     }
                     if app.quit || !event::poll(Duration::ZERO)? {

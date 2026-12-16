@@ -57,13 +57,67 @@ pub fn cut(line: &str, from: usize, to: usize) -> String {
     out
 }
 
+fn quote_bar_at(line: &str, min_col: usize) -> Option<usize> {
+    let mut col = 0usize;
+    let mut chars = line.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        let w = ch.width().unwrap_or(0);
+        if col < min_col {
+            chars.next();
+            col += w;
+            continue;
+        }
+        if ch == ' ' {
+            chars.next();
+            col += 1;
+            continue;
+        }
+        if ch == '▎' {
+            chars.next();
+            return match chars.peek() {
+                None | Some(&' ') => Some(col),
+                _ => None,
+            };
+        }
+        return None;
+    }
+    None
+}
+
+fn quote_margin(slice: &[String]) -> usize {
+    let mut min_col = 0usize;
+    loop {
+        let mut bar: Option<usize> = None;
+        for line in slice {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Some(at) = quote_bar_at(line, min_col) else { return min_col };
+            if let Some(prev) = bar {
+                if at != prev {
+                    return min_col;
+                }
+            } else {
+                bar = Some(at);
+            }
+        }
+        let Some(at) = bar else { return min_col };
+        min_col = at + 2;
+    }
+}
+
 pub fn text_of(sel: &Selection, lines: &[String]) -> String {
     let ((top, _), (bottom, _)) = sel.ordered();
+    if lines.is_empty() || top >= lines.len() {
+        return String::new();
+    }
+    let bottom = bottom.min(lines.len() - 1);
+    let margin = quote_margin(&lines[top..=bottom]);
     let mut out: Vec<String> = Vec::new();
-    for i in top..=bottom.min(lines.len().saturating_sub(1)) {
-        let line = &lines[i];
+    for (i, line) in lines.iter().enumerate().take(bottom + 1).skip(top) {
         let (from, to) = sel.columns_on(i, usize::MAX).unwrap_or((0, 0));
-        out.push(cut(line, from, to).trim_end().to_string());
+        let from = from.max(margin);
+        out.push(if from >= to { String::new() } else { cut(line, from, to).trim_end().to_string() });
     }
     let mut text = out.join("\n");
     while text.ends_with('\n') {
@@ -167,5 +221,35 @@ mod tests {
         assert_eq!(base64(b"oi"), "b2k=");
         assert_eq!(base64(b"hive"), "aGl2ZQ==");
         assert_eq!(base64(b"abc"), "YWJj");
+    }
+
+    #[test]
+    fn copies_inside_quote_without_margin_for_drag_and_linewise() {
+        let lines: Vec<String> = vec![
+            "  Preparei abaixo:".into(),
+            "".into(),
+            "  ▎ Sugestão de mensagem:".into(),
+            "  ▎".into(),
+            "  ▎ • item um".into(),
+            "  ▎   continua aqui".into(),
+            "  ▎ ▎ nota interna".into(),
+            "  ▎ ▎ segunda linha".into(),
+        ];
+        let drag = Selection { pane: "x".into(), anchor: (2, 4), head: (5, 18), linewise: false, dragging: false };
+        assert_eq!(text_of(&drag, &lines), "Sugestão de mensagem:\n\n• item um\n  continua aqui");
+        let drag_on_bar = Selection { anchor: (2, 2), head: (4, 12), ..drag.clone() };
+        assert_eq!(text_of(&drag_on_bar, &lines), "Sugestão de mensagem:\n\n• item um");
+        let linewise = Selection { anchor: (2, 0), head: (5, 0), linewise: true, ..drag.clone() };
+        assert_eq!(text_of(&linewise, &lines), "Sugestão de mensagem:\n\n• item um\n  continua aqui");
+        let nested = Selection { anchor: (6, 0), head: (7, 0), linewise: true, ..drag.clone() };
+        assert_eq!(text_of(&nested, &lines), "nota interna\nsegunda linha");
+        let mixed = Selection { anchor: (0, 0), head: (4, 0), linewise: true, ..drag };
+        assert_eq!(text_of(&mixed, &lines), "Preparei abaixo:\n\n▎ Sugestão de mensagem:\n▎\n▎ • item um");
+        let rendered: Vec<String> = crate::render::markdown("> linha 1\n>\n> - item 2", 40, "  ", ratatui::style::Style::default())
+            .into_iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let full = Selection { pane: "x".into(), anchor: (0, 0), head: (rendered.len() - 1, 0), linewise: true, dragging: false };
+        assert_eq!(text_of(&full, &rendered), "linha 1\n\n• item 2");
     }
 }

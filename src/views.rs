@@ -133,6 +133,15 @@ pub fn limit_chip(limits: &Value, width: usize) -> Line<'static> {
     ])
 }
 
+pub fn limit_chip_mini(limits: &Value) -> Line<'static> {
+    let Some((_, limit)) = tightest(limits) else {
+        return Line::styled(" —", Style::default().fg(DIM));
+    };
+    let pct = n(&limit, "percent");
+    let color = color_of(&limit);
+    Line::styled(format!(" {pct}%"), Style::default().fg(color))
+}
+
 fn section(title: &str) -> Line<'static> {
     Line::styled(format!(" {}", title.to_uppercase()), Style::default().fg(DIM).add_modifier(Modifier::BOLD))
 }

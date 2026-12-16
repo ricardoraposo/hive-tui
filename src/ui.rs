@@ -49,9 +49,10 @@ fn state_word(seat: &Seat) -> &'static str {
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     if app.rail && !app.zoom {
-        let rail_width = if area.width < 90 { 28 } else { 34 };
+        let mini = app.rail_is_mini();
+        let rail_width = crate::places::rail_width(area.width, mini);
         let [rail, main] = Layout::horizontal([Constraint::Length(rail_width), Constraint::Min(20)]).areas(area);
-        draw_rail(f, app, rail);
+        draw_rail(f, app, rail, mini);
         draw_body(f, app, main);
     } else {
         app.rail_hits.clear();
@@ -429,63 +430,163 @@ fn draw_view_hints(f: &mut Frame, app: &App, area: Rect, hint: &str) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn draw_rail(f: &mut Frame, app: &mut App, area: Rect) {
+fn mini_title(app: &App, border: Color, needs: usize, working: usize) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(" hive", Style::default().fg(border).add_modifier(Modifier::BOLD))];
+    if needs > 0 {
+        spans.push(Span::styled(" ●", Style::default().fg(NEEDS).add_modifier(Modifier::BOLD)));
+    } else if working > 0 {
+        let spin = SPINNER[app.tick as usize % SPINNER.len()];
+        spans.push(Span::styled(format!(" {spin}"), Style::default().fg(WORKING).add_modifier(Modifier::BOLD)));
+    }
+    spans
+}
+
+fn header_on_screen(rows: &[Row], header_index: usize, panes: &[String]) -> bool {
+    rows.iter()
+        .skip(header_index + 1)
+        .take_while(|r| !matches!(r, Row::Header { .. }))
+        .any(|r| matches!(r, Row::Seat(name) if panes.contains(name)))
+}
+
+fn draw_rail(f: &mut Frame, app: &mut App, area: Rect, mini: bool) {
     let border = if matches!(app.focus, Focus::Rail | Focus::Filter) { ACCENT } else { DIM };
     let needs = app.seats.iter().filter(|s| s.needs_you()).count();
     let working = app.seats.iter().filter(|s| !s.needs_you() && s.working()).count();
-    let mut title = vec![Span::styled(" hive ", Style::default().fg(border).add_modifier(Modifier::BOLD))];
-    if needs > 0 {
-        title.push(Span::styled(format!("● {needs} "), Style::default().fg(NEEDS)));
-    }
-    if working > 0 {
-        title.push(Span::styled(format!("{} {working} ", SPINNER[app.tick as usize % SPINNER.len()]), Style::default().fg(WORKING)));
-    }
-    let block = Block::default().borders(Borders::NONE).title(Line::from(title));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    let inner = Rect { width: inner.width.saturating_sub(1), ..inner };
-    let [list_area, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    let panes = app.panes();
+    let (list_area, foot) = if mini {
+        let inner = Rect { width: area.width.saturating_sub(1), ..area };
+        let [head, rule, list_area, foot] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        f.render_widget(Paragraph::new(Line::from(mini_title(app, border, needs, working))), head);
+        f.render_widget(Paragraph::new(Line::styled(" ─────", Style::default().fg(QUIET))), rule);
+        (list_area, foot)
+    } else {
+        let mut title = vec![Span::styled(" hive ", Style::default().fg(border).add_modifier(Modifier::BOLD))];
+        if needs > 0 {
+            title.push(Span::styled(format!("● {needs} "), Style::default().fg(NEEDS)));
+        }
+        if working > 0 {
+            title.push(Span::styled(format!("{} {working} ", SPINNER[app.tick as usize % SPINNER.len()]), Style::default().fg(WORKING)));
+        }
+        let block = Block::default().borders(Borders::NONE).title(Line::from(title));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let inner = Rect { width: inner.width.saturating_sub(1), ..inner };
+        let [list_area, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+        (list_area, foot)
+    };
     let width = list_area.width as usize;
     let mut lines: Vec<Line> = Vec::new();
     let mut selected_line = 0;
     let mut seat_lines: Vec<(usize, String, u16)> = Vec::new();
-    let panes = app.panes();
+    let mut slot = 0usize;
     if let Some(e) = &app.error {
-        for l in render::wrap(vec![(e.clone(), Style::default().fg(NEEDS))], width, Span::raw(" "), Span::raw(" ")) {
-            lines.push(l);
+        if mini {
+            lines.push(Line::styled(" !", Style::default().fg(NEEDS)));
+        } else {
+            for l in render::wrap(vec![(e.clone(), Style::default().fg(NEEDS))], width, Span::raw(" "), Span::raw(" ")) {
+                lines.push(l);
+            }
         }
     } else if !app.loaded {
-        lines.push(Line::styled(" looking for the hive…", Style::default().fg(DIM)));
+        lines.push(Line::styled(if mini { " …" } else { " looking for the hive…" }, Style::default().fg(DIM)));
     }
-    for row in &app.rows {
+    for (idx, row) in app.rows.iter().enumerate() {
         match row {
-            Row::Header { label, current, .. } => {
-                lines.push(Line::from(""));
-                let mut spans = vec![Span::styled(format!(" {}", label.to_uppercase()), Style::default().fg(DIM).add_modifier(Modifier::BOLD))];
-                if *current {
-                    spans.push(Span::styled(" ◂ on screen", Style::default().fg(DIM)));
+            Row::Header { label, current, block } => {
+                slot = 0;
+                if mini {
+                    if !lines.is_empty() {
+                        lines.push(Line::from(""));
+                    }
+                    if *block {
+                        let num = label.strip_prefix("block ").or_else(|| label.split(" · ").next()).unwrap_or("?");
+                        let on_screen = header_on_screen(&app.rows, idx, &panes);
+                        if on_screen {
+                            lines.push(Line::from(vec![
+                                Span::styled(format!(" B{num} "), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                                Span::styled("◂", Style::default().fg(ACCENT)),
+                            ]));
+                        } else {
+                            lines.push(Line::styled(format!(" B{num}"), Style::default().fg(DIM).add_modifier(Modifier::BOLD)));
+                        }
+                    } else {
+                        lines.push(Line::styled(" out", Style::default().fg(DIM).add_modifier(Modifier::BOLD)));
+                    }
+                } else {
+                    lines.push(Line::from(""));
+                    let mut spans = vec![Span::styled(format!(" {}", label.to_uppercase()), Style::default().fg(DIM).add_modifier(Modifier::BOLD))];
+                    if *current {
+                        spans.push(Span::styled(" ◂ on screen", Style::default().fg(DIM)));
+                    }
+                    lines.push(Line::from(spans));
                 }
-                lines.push(Line::from(spans));
             }
             Row::Settled { parent, count, open, depth } => {
                 seat_lines.push((lines.len(), format!("\u{1}settled:{parent}"), 1));
-                lines.push(Line::from(vec![
-                    Span::raw(" "),
-                    Span::raw("  ".repeat(*depth)),
-                    Span::styled(format!("{} {count} settled", if *open { "⌄" } else { "›" }), Style::default().fg(QUIET)),
-                ]));
+                if mini {
+                    let arrow = if *open { "⌄" } else { "›" };
+                    lines.push(Line::styled(format!("  {arrow} {count}"), Style::default().fg(QUIET)));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::raw(" "),
+                        Span::raw("  ".repeat(*depth)),
+                        Span::styled(format!("{} {count} settled", if *open { "⌄" } else { "›" }), Style::default().fg(QUIET)),
+                    ]));
+                }
             }
             Row::Seat(name) => {
                 let Some(seat) = app.seat(name) else { continue };
                 let deep = app.depth.get(name).copied().unwrap_or(0);
-                let indent = "  ".repeat(deep);
+                if deep == 0 {
+                    slot += 1;
+                }
                 let is_sel = app.selected.as_deref() == Some(name.as_str());
                 let in_panes = panes.contains(name);
                 if is_sel {
                     selected_line = lines.len();
                 }
-                seat_lines.push((lines.len(), name.clone(), 2));
                 let bg = if is_sel { Style::default().bg(SELECTED) } else { Style::default() };
+                if mini {
+                    seat_lines.push((lines.len(), name.clone(), 1));
+                    let mark = if is_sel { "▌" } else { " " };
+                    let mut spans = if deep > 0 {
+                        vec![
+                            Span::styled(mark, bg.fg(ACCENT)),
+                            Span::styled(" › ", bg.fg(QUIET)),
+                            glyph(seat, app.tick).patch_style(bg),
+                        ]
+                    } else {
+                        let num = format!("{slot:<2}");
+                        let num_style = if is_sel {
+                            bg.add_modifier(Modifier::BOLD)
+                        } else if in_panes {
+                            bg.fg(Color::Rgb(190, 194, 204))
+                        } else {
+                            bg.fg(DIM)
+                        };
+                        vec![
+                            Span::styled(mark, bg.fg(ACCENT)),
+                            Span::styled(" ", bg),
+                            glyph(seat, app.tick).patch_style(bg),
+                            Span::styled(" ", bg),
+                            Span::styled(num, num_style),
+                        ]
+                    };
+                    let used: usize = spans.iter().map(|s| s.content.width()).sum();
+                    if width > used {
+                        spans.push(Span::styled(" ".repeat(width - used), bg));
+                    }
+                    lines.push(Line::from(spans));
+                    continue;
+                }
+                let indent = "  ".repeat(deep);
+                seat_lines.push((lines.len(), name.clone(), 2));
                 let title_style = if is_sel { bg.add_modifier(Modifier::BOLD) } else { bg };
                 let label = render::clip(seat.label(), width.saturating_sub(4 + indent.width()));
                 let pad = width.saturating_sub(3 + indent.width() + label.width());
@@ -533,6 +634,12 @@ fn draw_rail(f: &mut Frame, app: &mut App, area: Rect) {
             Span::raw(app.filter.clone()),
             Span::styled(if app.focus == Focus::Filter { "▏" } else { "" }, Style::default().fg(ACCENT)),
         ])
+    } else if mini {
+        if let Some(limits) = app.limits.as_ref().filter(|l| crate::views::tightest(l).is_some()) {
+            crate::views::limit_chip_mini(limits)
+        } else {
+            Line::styled(format!(" {}", app.seats.len()), Style::default().fg(DIM))
+        }
     } else if let Some(limits) = app.limits.as_ref().filter(|l| crate::views::tightest(l).is_some()) {
         crate::views::limit_chip(limits, foot.width as usize)
     } else {
@@ -815,18 +922,19 @@ fn draw_new_chat(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         wrap_chars(&nc.prompt, width.saturating_sub(4).max(8)).into_iter().map(|l| Line::from(format!("   {l}"))).collect()
     };
-    let wrapped_len = wrapped.len().max(1);
     lines.extend(wrapped);
     lines.push(Line::from(""));
     let status = if nc.sending { "opening the chat…".to_string() } else { "enter opens the chat · tab moves between fields · esc cancels".to_string() };
     lines.push(Line::styled(format!(" {}", render::clip(&status, width.saturating_sub(2))), Style::default().fg(if nc.sending { WORKING } else { QUIET })));
+    let before = wrap_chars(&nc.prompt[..crate::caret::snap(&nc.prompt, nc.caret)], width.saturating_sub(4).max(8));
+    let caret_line = body_top + before.len() - 1;
     let total = lines.len();
     let height = inner.height as usize;
-    let skip = total.saturating_sub(height);
+    let skip = total.saturating_sub(height).min(caret_line);
     f.render_widget(Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()), inner);
     if on && !nc.sending && app.focus == Focus::NewChat {
-        let last = wrap_chars(&nc.prompt, width.saturating_sub(4).max(8)).last().cloned().unwrap_or_default();
-        let row = (body_top + wrapped_len - 1).saturating_sub(skip);
+        let last = before.last().cloned().unwrap_or_default();
+        let row = caret_line.saturating_sub(skip);
         if row < height {
             let x = inner.x + 3 + (last.width() as u16).min(inner.width.saturating_sub(4));
             f.set_cursor_position(Position::new(x, inner.y + row as u16));
@@ -859,7 +967,11 @@ fn draw_pane(f: &mut Frame, app: &mut App, name: &str, area: Rect) {
 
     let draft = app.drafts.get(name).cloned().unwrap_or_default();
     let typing = focused && app.focus == Focus::Input;
-    let input_lines = wrap_chars(&draft, width.saturating_sub(3).max(8));
+    let wrap_width = width.saturating_sub(3).max(8);
+    let input_lines = wrap_chars(&draft, wrap_width);
+    let before_caret = wrap_chars(&draft[..app.caret_of(name)], wrap_width);
+    let caret_row = before_caret.len().saturating_sub(1);
+    let caret_col = before_caret.last().map(|l| l.width()).unwrap_or(0) as u16;
     let input_height = (input_lines.len().clamp(1, 6) + 1) as u16;
     let pending = app.transcripts.get(name).and_then(|t| t.pending.clone());
     let answering = focused && app.focus == Focus::Answer;
@@ -1031,14 +1143,25 @@ fn draw_pane(f: &mut Frame, app: &mut App, name: &str, area: Rect) {
         }
     } else if let Some(p) = pending {
         if answering {
-            let (title, qlines) = answer_card(app, &p, question.width as usize);
+            let (title, qlines, spot) = answer_card(app, &p, question.width as usize);
             let block = Block::default().borders(Borders::TOP).border_style(Style::default().fg(ACCENT)).title(Span::styled(title, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
             let qin = block.inner(question);
             f.render_widget(Clear, question);
             f.render_widget(block, question);
-            let focus = qlines.iter().position(|l| l.spans.first().is_some_and(|s| s.content.contains('▸'))).unwrap_or(0);
-            let skip = (focus + 2).saturating_sub(qin.height as usize);
+            let skip = match spot {
+                Some((line, _)) => (line + 1).saturating_sub(qin.height as usize),
+                None => {
+                    let focus = qlines.iter().position(|l| l.spans.first().is_some_and(|s| s.content.contains('▸'))).unwrap_or(0);
+                    (focus + 2).saturating_sub(qin.height as usize)
+                }
+            };
             f.render_widget(Paragraph::new(qlines.into_iter().skip(skip).collect::<Vec<_>>()), qin);
+            if let Some((line, col)) = spot {
+                let row = line.saturating_sub(skip);
+                if row < qin.height as usize {
+                    f.set_cursor_position(Position::new(qin.x + col.min(qin.width.saturating_sub(1)), qin.y + row as u16));
+                }
+            }
         } else {
             let n = p.questions.len();
             let text = if n == 1 { " ? a question waits · a to answer ".to_string() } else { format!(" ? {n} questions wait · a to answer ") };
@@ -1086,16 +1209,17 @@ fn draw_pane(f: &mut Frame, app: &mut App, name: &str, area: Rect) {
         1 => " · ▣ 1 image".to_string(),
         n => format!(" · ▣ {n} images"),
     };
-    let label = if typing { format!(" to {name}{mode}{pics} ") } else if focused { format!(" i to write{mode}{pics} ") } else { String::new() };
+    let waiting = if typing { app.aside_waiting() } else { String::new() };
+    let label = if typing { format!(" to {name}{mode}{pics}{waiting} ") } else if focused { format!(" i to write{mode}{pics} ") } else { String::new() };
     let block = Block::default().borders(Borders::TOP).border_style(Style::default().fg(line_color)).title(Span::styled(label, Style::default().fg(line_color)));
     let field = block.inner(input);
     f.render_widget(block, input);
     let visible = field.height as usize;
-    let skip = input_lines.len().saturating_sub(visible);
+    let skip = input_lines.len().saturating_sub(visible).min(caret_row);
     if draft.is_empty() && !typing {
         f.render_widget(Paragraph::new(Line::styled(" message…", Style::default().fg(QUIET))), field);
     } else {
-        let shown: Vec<Line> = input_lines.iter().skip(skip).map(|l| Line::raw(format!(" {l}"))).collect();
+        let shown: Vec<Line> = input_lines.iter().skip(skip).take(visible).map(|l| Line::raw(format!(" {l}"))).collect();
         f.render_widget(Paragraph::new(shown), field);
     }
     if typing {
@@ -1124,13 +1248,12 @@ fn draw_pane(f: &mut Frame, app: &mut App, name: &str, area: Rect) {
                 .collect();
             f.render_widget(Paragraph::new(rows), r);
         }
-        let last = input_lines.last().map(|l| l.width()).unwrap_or(0) as u16;
-        let row = (input_lines.len() - skip).saturating_sub(1) as u16;
-        f.set_cursor_position(Position::new(field.x + 1 + last, field.y + row));
+        let row = caret_row.saturating_sub(skip) as u16;
+        f.set_cursor_position(Position::new(field.x + 1 + caret_col, field.y + row));
     }
 }
 
-fn answer_card(app: &App, p: &crate::transcript::Pending, width: usize) -> (String, Vec<Line<'static>>) {
+fn answer_card(app: &App, p: &crate::transcript::Pending, width: usize) -> (String, Vec<Line<'static>>, Option<(usize, u16)>) {
     let fresh;
     let a = if app.answering.id == p.id {
         &app.answering
@@ -1169,9 +1292,9 @@ fn answer_card(app: &App, p: &crate::transcript::Pending, width: usize) -> (Stri
             ]));
             lines.extend(render::wrap(vec![(said, style)], w, Span::raw("    ↳ "), Span::raw("      ")));
         }
-        return (" review · enter sends the answers ".to_string(), lines);
+        return (" review · enter sends the answers ".to_string(), lines, None);
     }
-    let Some(q) = p.questions.get(a.step) else { return (String::new(), lines) };
+    let Some(q) = p.questions.get(a.step) else { return (String::new(), lines, None) };
     let many = if q.multi { " · pick as many as you like" } else { "" };
     let title = if n > 1 { format!(" {}/{n} · {}{many} ", a.step + 1, q.header) } else { format!(" {}{many} ", q.header) };
     lines.extend(render::markdown(&q.question, w, " ", Style::default().add_modifier(Modifier::BOLD)));
@@ -1196,38 +1319,45 @@ fn answer_card(app: &App, p: &crate::transcript::Pending, width: usize) -> (Stri
         }
     }
     let files = a.files.get(a.step).map_or(0, Vec::len);
+    let mut spot = None;
     if a.writing || own || files > 0 {
         let lead = if a.writing { " ▸ " } else { "   " };
-        let mut spans = vec![Span::styled(lead, Style::default().fg(ACCENT)), Span::styled("✎ ", Style::default().fg(if own { DONE } else { DIM }))];
+        let mark = vec![Span::styled(lead, Style::default().fg(ACCENT)), Span::styled("✎ ", Style::default().fg(if own { DONE } else { DIM }))];
+        let room = w.saturating_sub(6).max(8);
         if typed.is_empty() && a.writing {
-            spans.push(Span::styled("your own answer…", Style::default().fg(DIM)));
+            spot = Some((lines.len(), 5));
+            lines.push(Line::from([mark, vec![Span::styled("your own answer…", Style::default().fg(DIM))]].concat()));
         } else {
-            spans.push(Span::styled(render::clip(&typed.split_whitespace().collect::<Vec<_>>().join(" "), w.saturating_sub(8)), Style::default().add_modifier(Modifier::BOLD)));
+            let at = a.carets.get(a.step).map_or(typed.len(), |&c| crate::caret::snap(&typed, c));
+            let before = wrap_chars(&typed[..at], room);
+            if a.writing {
+                spot = Some((lines.len() + before.len() - 1, 5 + before.last().map_or(0, |l| l.width()) as u16));
+            }
+            for (i, part) in wrap_chars(&typed, room).into_iter().enumerate() {
+                let head = if i == 0 { mark.clone() } else { vec![Span::raw("     ")] };
+                lines.push(Line::from([head, vec![Span::styled(part, Style::default().add_modifier(Modifier::BOLD))]].concat()));
+            }
         }
-        if a.writing {
-            spans.push(Span::styled("▏", Style::default().fg(ACCENT)));
-        }
-        lines.push(Line::from(spans));
         if files > 0 {
             lines.push(Line::styled(format!("     + {files} image{} attached", if files == 1 { "" } else { "s" }), Style::default().fg(DIM)));
         }
     } else {
         lines.push(Line::styled("   o your own answer", Style::default().fg(QUIET)));
     }
-    (title, lines)
+    (title, lines, spot)
 }
 
 fn draw_hints(f: &mut Frame, app: &App, hints: Rect, panes: usize) {
     let hint = match app.focus {
         Focus::NewChat => "tab next field · j/k or ctrl+n/p choose · enter opens the chat · shift+enter new line · ctrl+c clear · ctrl+v image · esc cancels",
-        Focus::Input => "enter send · shift+enter new line · ctrl+c clear (empty: stop) · ctrl+u/d scroll · ctrl+v image · ctrl+s steer in now · / commands · esc back",
+        Focus::Input => "enter send · shift+enter new line · ctrl+c clear (empty: stop) · ctrl+u/d scroll · ctrl+v image · ctrl+s steer in now · alt+a answer · alt+q queue · / commands · esc back",
         Focus::Answer => app.answer_hint(),
         Focus::Filter => "type to find · ↑↓ move · enter open it and show every chat again · esc cancel",
         Focus::Pick => "j/k or ctrl+n/p move · enter or 1-9 pick · esc back",
         Focus::Command => "",
         Focus::Queue => "j/k or ctrl+n/p move · s or enter steer it in now · d drop · e edit · esc back",
         Focus::Chat if app.zoom => "z back to the block · j/k scroll · h/l other chat · space n/p blocks · i write · ? help",
-        Focus::Chat if panes > 1 => "j/k scroll · h/l other chat, then the next block · space n/p blocks · ] [ sub chats · i write · z full screen · ? help",
+        Focus::Chat if panes > 1 => "j/k scroll · h/l other chat, then the next block · H/L carry it · space n/p blocks · ] [ sub chats · i write · z full screen · ? help",
         Focus::Chat => "j/k scroll · h/l other block · space n/p blocks · ] [ sub chats · i write · z full screen · ? help",
         Focus::Rail => "click a chat · j/k scroll · space n/p blocks · i write · space leader · / find · : commands · ? help · :q close",
     };
@@ -1292,13 +1422,17 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("x x  ctrl+c", "stop its turn (in the box, ctrl+c clears first)"),
         ("space x  :close", "close it (asks y first)"),
         ("m", "mid-turn messages: auto steer, queue or steer"),
+        ("← → ↑ ↓  home end", "move in the text you are writing (ctrl or alt + ← → jump a word)"),
+        ("del  ctrl+w  ctrl+k", "delete ahead · the word behind · to the end of the line"),
         ("ctrl+s", "send this one into the turn now"),
         ("ctrl+v", "paste the clipboard image (or paste an image path)"),
         ("q", "the queue: steer in, drop or edit"),
         ("ctrl+u / ctrl+d  wheel", "scroll the chat, even while writing"),
         ("g / G", "top / follow the end"),
         ("tab", "next chat of the block, going round"),
+        ("H / L", "carry the chat left / right; at the edge it swaps with the next block's chat"),
         ("z", "full screen for this chat, z again to go back"),
+        ("space l", "minimize or expand the list"),
         ("\\", "hide or show the list"),
         ("esc", "back to the list"),
         ("t", "show or fold tools"),

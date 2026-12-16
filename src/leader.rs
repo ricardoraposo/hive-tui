@@ -10,7 +10,7 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("x", "close this chat", "close"),
     ("z", "full screen for this chat / back", "zoom"),
     ("h", "history: open a closed chat again", "@history"),
-    ("l", "hide or show the list", "list"),
+    ("l", "minimize or expand the list", "mini"),
     ("t", "show or fold tools", "tools"),
     ("o", "images of this chat", "@images"),
     ("s", "show or hide settled sub chats", "@settled"),
@@ -90,6 +90,7 @@ mod tests {
         assert!(matches!(step("b"), Step::Wait));
         assert!(matches!(step("b2"), Step::Run("block 2")));
         assert!(matches!(step("cm"), Step::Run("model")));
+        assert!(matches!(step("l"), Step::Run("mini")));
         assert!(matches!(step("w"), Step::Miss));
         assert!(matches!(step("bw"), Step::Miss));
         assert_eq!(choices("m").len(), 3);

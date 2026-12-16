@@ -54,6 +54,7 @@ pub struct NewChat {
     pub model: usize,
     pub effort: usize,
     pub prompt: String,
+    pub caret: usize,
     pub images: Vec<String>,
     pub field: Field,
     pub target: String,
@@ -63,6 +64,10 @@ pub struct NewChat {
 }
 
 impl NewChat {
+    pub fn insert(&mut self, piece: &str) {
+        crate::caret::insert(&mut self.prompt, &mut self.caret, piece);
+    }
+
     pub fn new(prompt: String, target: String, block_number: usize) -> Self {
         NewChat {
             agents: Err("asking the hive which providers run here…".into()),
@@ -70,6 +75,7 @@ impl NewChat {
             models: HashMap::new(),
             model: 0,
             effort: 0,
+            caret: prompt.len(),
             prompt,
             images: Vec::new(),
             field: Field::Prompt,

@@ -1,10 +1,10 @@
 use crate::paths;
 use rusty_leveldb::{DB, LdbIterator, Options};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Block {
     #[serde(default)]
     pub id: String,

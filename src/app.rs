@@ -1,5 +1,6 @@
 use crate::api::Seat;
 use crate::blocks::Layout;
+use crate::caret;
 use crate::commands::{self, Outcome, Picker};
 use crate::seat;
 use crate::shell;
@@ -24,7 +25,7 @@ pub enum Focus {
     NewChat,
 }
 
-pub const COMMANDS: [(&str, &str); 25] = [
+pub const COMMANDS: [(&str, &str); 26] = [
     ("q", "close the hive tui (also :q! :qa :wq :x, or ZZ)"),
     ("new", "new chat panel: :new [prompt]"),
     ("history", "closed chats, to open again: :history [words]"),
@@ -47,6 +48,7 @@ pub const COMMANDS: [(&str, &str); 25] = [
     ("queue", "the queue of the chat in focus"),
     ("zoom", "full screen for this chat, again to go back"),
     ("list", "hide or show the list of chats"),
+    ("mini", "minimize or expand the list"),
     ("tools", "show or fold tool calls"),
     ("find", "find a chat: :find backoffice"),
     ("help", "all keys"),
@@ -117,10 +119,12 @@ pub struct App {
     pub transcripts: HashMap<String, Transcript>,
     pub focus: Focus,
     pub drafts: HashMap<String, String>,
+    pub tails: HashMap<String, usize>,
     pub filter: String,
     pub scrolls: HashMap<String, usize>,
     pub zoom: bool,
     pub rail: bool,
+    pub rail_mini: bool,
     pub show_tools: bool,
     pub help: bool,
     pub status: Option<(String, Instant, bool)>,
@@ -133,6 +137,7 @@ pub struct App {
     pub command_history: Vec<String>,
     pub command_back: usize,
     pub command_from: Option<Focus>,
+    pub back_to_input: bool,
     pub pending_z: bool,
     pub leader: Option<String>,
     pub closing: Option<String>,
@@ -155,6 +160,7 @@ pub struct App {
     pub new_chat: Option<crate::newchat::NewChat>,
     pub places: crate::places::Places,
     pub block_size: usize,
+    pub term_width: u16,
     pub caches: HashMap<String, LineCache>,
     pub totals: HashMap<String, usize>,
     pub attached: HashMap<String, Vec<String>>,
@@ -206,10 +212,12 @@ impl App {
             transcripts: HashMap::new(),
             focus: Focus::Chat,
             drafts: HashMap::new(),
+            tails: HashMap::new(),
             filter: String::new(),
             scrolls: HashMap::new(),
             zoom: false,
             rail: true,
+            rail_mini: false,
             show_tools: true,
             help: false,
             status: None,
@@ -222,6 +230,7 @@ impl App {
             command_history: Vec::new(),
             command_back: 0,
             command_from: None,
+            back_to_input: false,
             pending_z: false,
             leader: None,
             closing: None,
@@ -244,6 +253,7 @@ impl App {
             new_chat: None,
             places: crate::places::Places::load(),
             block_size: 4,
+            term_width: 0,
             caches: HashMap::new(),
             totals: HashMap::new(),
             attached: HashMap::new(),
@@ -447,7 +457,7 @@ impl App {
         }
         self.ask_context();
         if self.focus == Focus::Queue && self.transcript().is_none_or(|t| t.queued.is_empty()) {
-            self.focus = Focus::Chat;
+            self.leave_aside();
         }
         if self.status.as_ref().is_some_and(|(_, at, _)| at.elapsed() > Duration::from_secs(5)) {
             self.status = None;
@@ -456,8 +466,29 @@ impl App {
             self.armed_stop = None;
         }
         if self.focus == Focus::Answer && self.pending_questions() == 0 {
-            self.focus = Focus::Chat;
+            self.leave_aside();
         }
+    }
+
+    fn leave_aside(&mut self) {
+        self.focus = if std::mem::take(&mut self.back_to_input) { Focus::Input } else { Focus::Chat };
+    }
+
+    pub fn aside_waiting(&self) -> String {
+        let asked = if self.pending_questions() > 0 { " · ? alt+a answers" } else { "" };
+        let queued = if self.transcript().is_some_and(|t| !t.queued.is_empty()) { " · alt+q queue" } else { "" };
+        format!("{asked}{queued}")
+    }
+
+    fn aside_from_input(&mut self, to: Focus) {
+        match to {
+            Focus::Answer if self.pending_questions() == 0 => return self.say("no question waiting in this chat", false),
+            Focus::Queue if self.transcript().is_none_or(|t| t.queued.is_empty()) => return self.say("nothing waiting in this chat's queue", false),
+            Focus::Queue => self.queue_at = 0,
+            _ => {}
+        }
+        self.back_to_input = true;
+        self.focus = to;
     }
 
     fn matches(&self, seat: &Seat) -> bool {
@@ -468,6 +499,50 @@ impl App {
             || seat.repo.to_lowercase().contains(&q)
     }
 
+    pub fn rail_is_mini(&self) -> bool {
+        self.rail_mini && self.focus != Focus::Filter && self.filter.is_empty()
+    }
+
+    pub fn block_cap(&self) -> Option<usize> {
+        crate::places::block_capacity(self.term_width, self.rail, self.rail_is_mini())
+    }
+
+    fn block_capacity(&self) -> usize {
+        self.block_cap().unwrap_or(self.block_size)
+    }
+
+    pub fn set_width(&mut self, width: u16) {
+        let before = self.block_cap();
+        self.term_width = width;
+        if self.block_cap() != before {
+            self.rebuild();
+        }
+    }
+
+    fn toggle_rail(&mut self) {
+        let before = self.block_cap();
+        self.rail = !self.rail;
+        if !self.rail && self.focus == Focus::Rail {
+            self.focus = Focus::Chat;
+        }
+        if self.block_cap() != before {
+            self.rebuild();
+        }
+    }
+
+    fn toggle_rail_mini(&mut self) {
+        let before = self.block_cap();
+        if !self.rail {
+            self.rail = true;
+            self.rail_mini = true;
+        } else {
+            self.rail_mini = !self.rail_mini;
+        }
+        if self.block_cap() != before {
+            self.rebuild();
+        }
+    }
+
     pub fn rebuild(&mut self) {
         let mut rows = Vec::new();
         let mut by_state: Vec<&Seat> = self.seats.iter().collect();
@@ -476,7 +551,7 @@ impl App {
             rows.push(Row::Header { label: format!("matching “{}”", self.filter), current: false, block: false });
             rows.extend(by_state.iter().filter(|s| self.matches(s)).map(|s| Row::Seat(s.name.clone())));
         } else if let Some(layout) = self.layout.as_ref().filter(|l| !l.blocks.is_empty() || !self.places.list.is_empty() || !self.places.moves.is_empty()) {
-            let blocks = self.places.apply(&layout.blocks);
+            let blocks = self.blocks_now();
             let tree = crate::tree::build(&blocks, &self.seats, layout.current, &self.settled_open, self.selected.as_deref());
             self.depth = tree.depth;
             self.rows = tree.rows;
@@ -509,6 +584,8 @@ impl App {
             if self.filter.is_empty() || first.is_some() {
                 self.switch_to(first);
             }
+        } else {
+            self.sync_panes();
         }
     }
 
@@ -579,6 +656,7 @@ impl App {
         }
         self.selected = name;
         self.answering = Answering::default();
+        self.back_to_input = false;
         self.sync_panes();
         if self.focus == Focus::Answer {
             self.focus = Focus::Chat;
@@ -689,8 +767,29 @@ impl App {
     }
 
     pub fn blocks_now(&self) -> Vec<crate::blocks::Block> {
+        let blocks = self.placed();
+        match self.block_cap() {
+            Some(cap) => crate::places::reflow(blocks, &self.alive(), cap),
+            None => blocks,
+        }
+    }
+
+    fn placed(&self) -> Vec<crate::blocks::Block> {
         let gui = self.layout.as_ref().map(|l| l.blocks.clone()).unwrap_or_default();
-        self.places.apply(&gui)
+        let mut blocks = self.places.apply(&gui);
+        let alive = self.alive();
+        let mut loose: Vec<&str> = self
+            .seats
+            .iter()
+            .filter(|s| !blocks.iter().any(|b| b.keys.contains(&s.name)))
+            .filter(|s| s.by.is_empty() || s.by == s.name || !alive.contains(&s.by))
+            .map(|s| s.name.as_str())
+            .collect();
+        loose.sort();
+        for name in loose {
+            crate::places::put_in(&mut blocks, name, crate::places::LOOSE_BLOCK);
+        }
+        blocks
     }
 
     fn alive(&self) -> std::collections::HashSet<String> {
@@ -709,7 +808,7 @@ impl App {
         });
     }
 
-    fn open_new_chat(&mut self, prompt: String) {
+    fn target_for_new(&self) -> (String, usize) {
         let blocks = self.blocks_now();
         let from = self
             .selected
@@ -717,7 +816,11 @@ impl App {
             .and_then(|n| blocks.iter().position(|b| b.keys.contains(n)))
             .or(self.layout.as_ref().and_then(|l| l.current))
             .unwrap_or(0);
-        let (target, number) = crate::places::target_for(&blocks, &self.alive(), from, self.block_size);
+        crate::places::target_for(&blocks, &self.alive(), from, self.block_capacity())
+    }
+
+    fn open_new_chat(&mut self, prompt: String) {
+        let (target, number) = self.target_for_new();
         self.new_chat = Some(crate::newchat::NewChat::new(prompt, target, number));
         self.view = View::Chats;
         self.help = false;
@@ -766,13 +869,23 @@ impl App {
         let here = blocks.iter().position(|b| b.keys.contains(&name)).or_else(|| blocks.iter().position(|b| b.keys.contains(&root)));
         let others = |i: usize| blocks[i].keys.iter().any(|k| alive.contains(k) && *k != name);
         let count = blocks.iter().filter(|b| b.keys.iter().any(|k| alive.contains(k))).count();
+        let limit = self.block_cap();
+        let has_room = |i: usize| limit.is_none_or(|cap| blocks[i].keys.iter().filter(|k| alive.contains(*k)).count() < cap);
         let target = match arg {
-            "next" | ">" | "+" => match (here.map_or(0, |h| h + 1)..blocks.len()).find(|&i| others(i)) {
+            "next" | ">" | "+" => match (here.map_or(0, |h| h + 1)..blocks.len()).find(|&i| others(i) && has_room(i)) {
                 Some(i) => block_id(&blocks, i),
-                None if here.is_some_and(|h| !others(h)) => return self.say("this chat is already alone in the last block", false),
+                None if here.is_some_and(|h| !others(h)) => {
+                    let msg = if (here.map_or(0, |h| h + 1)..blocks.len()).any(others) {
+                        "later blocks are full at this width"
+                    } else {
+                        "this chat is already alone in the last block"
+                    };
+                    return self.say(msg, false);
+                }
                 None => fresh_id(),
             },
             "prev" | "previous" | "<" | "-" => match here.and_then(|h| (0..h).rev().find(|&i| others(i))) {
+                Some(i) if !has_room(i) => return self.say(format!("block {} is full at this width", shown_number(&blocks, &alive, i)), false),
                 Some(i) => block_id(&blocks, i),
                 None => return self.say("there is no block before this one", false),
             },
@@ -781,6 +894,7 @@ impl App {
                 Some((_, Some(i))) if here == Some(i) && blocks[i].keys.contains(&name) => {
                     return self.say(format!("this chat is already in block {n}"), false);
                 }
+                Some((n, Some(i))) if !has_room(i) => return self.say(format!("block {n} is full at this width"), false),
                 Some((_, Some(i))) => block_id(&blocks, i),
                 Some((n, None)) if n == count + 1 => fresh_id(),
                 _ => return self.say("which block? :move 2 · next · prev · new", true),
@@ -793,15 +907,32 @@ impl App {
         self.say(format!("moved to block {number}"), false);
     }
 
+    fn shift_chat(&mut self, delta: isize) {
+        use crate::places::{shift, shown_number, Shift};
+        let Some(name) = self.selected.clone() else { return self.say("no chat in focus", true) };
+        let placed = self.placed();
+        let alive = self.alive();
+        let key = if placed.iter().any(|b| b.keys.contains(&name)) { name.clone() } else { self.family().0.unwrap_or_else(|| name.clone()) };
+        let block_of = |app: &Self| {
+            let now = app.blocks_now();
+            now.iter().position(|b| b.keys.contains(&key)).map(|i| shown_number(&now, &alive, i))
+        };
+        let before = block_of(self);
+        match shift(&placed, &alive, self.block_cap(), &key, delta) {
+            Shift::Edge if delta < 0 => return self.say("this chat is already the first one", false),
+            Shift::Edge => return self.say("this chat is already the last one", false),
+            Shift::Swapped(blocks) | Shift::NewBlock(blocks) => self.places.arrange(blocks),
+        }
+        self.rebuild();
+        self.switch_to(Some(name));
+        let after = block_of(self);
+        if after != before {
+            self.say(format!("moved to block {}", after.unwrap_or(0)), false);
+        }
+    }
+
     fn target_block(&self) -> String {
-        let blocks = self.blocks_now();
-        let from = self
-            .selected
-            .as_ref()
-            .and_then(|n| blocks.iter().position(|b| b.keys.contains(n)))
-            .or(self.layout.as_ref().and_then(|l| l.current))
-            .unwrap_or(0);
-        crate::places::target_for(&blocks, &self.alive(), from, self.block_size).0
+        self.target_for_new().0
     }
 
     fn open_mcp(&mut self) {
@@ -1083,7 +1214,8 @@ impl App {
                 }
                 KeyCode::Char(c) if !ctrl && !alt => {
                     nc.field = Field::Prompt;
-                    nc.prompt.push(c);
+                    nc.caret = nc.prompt.len();
+                    nc.insert(c.encode_utf8(&mut [0; 4]));
                     None
                 }
                 _ => None,
@@ -1093,25 +1225,15 @@ impl App {
             }
             return;
         }
+        let plain = !alt && !key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => nc.prompt.push('\n'),
-            KeyCode::Char('j') if ctrl => nc.prompt.push('\n'),
-            KeyCode::Enter => self.send_new_chat(),
+            KeyCode::Enter if plain => self.send_new_chat(),
             KeyCode::Char('v') if ctrl || alt => self.attach_to_new_chat(None),
-            KeyCode::Char('w') if ctrl => {
-                let kept = nc.prompt.trim_end().rsplit_once(char::is_whitespace).map(|(a, _)| format!("{a} ")).unwrap_or_default();
-                nc.prompt = kept;
+            _ => {
+                if !caret::edit(&mut nc.prompt, &mut nc.caret, &key) && key.code == KeyCode::Up {
+                    nc.step_field(-1);
+                }
             }
-            KeyCode::Backspace if alt || ctrl => {
-                let kept = nc.prompt.trim_end().rsplit_once(char::is_whitespace).map(|(a, _)| format!("{a} ")).unwrap_or_default();
-                nc.prompt = kept;
-            }
-            KeyCode::Backspace => {
-                nc.prompt.pop();
-            }
-            KeyCode::Up if nc.prompt.is_empty() => nc.step_field(-1),
-            KeyCode::Char(c) if !ctrl && !alt => nc.prompt.push(c),
-            _ => {}
         }
     }
 
@@ -1194,6 +1316,47 @@ impl App {
         Some(self.drafts.entry(name).or_default())
     }
 
+    pub fn caret_of(&self, name: &str) -> usize {
+        let text = self.drafts.get(name).map(String::as_str).unwrap_or("");
+        caret::from_tail(text, self.tails.get(name).copied().unwrap_or(0))
+    }
+
+    fn set_caret_of(&mut self, name: &str, at: usize) {
+        let text = self.drafts.get(name).map(String::as_str).unwrap_or("");
+        let tail = caret::to_tail(text, at);
+        if tail == 0 {
+            self.tails.remove(name);
+        } else {
+            self.tails.insert(name.to_string(), tail);
+        }
+    }
+
+    fn insert_at_caret(&mut self, name: &str, text: &str) {
+        let at = self.caret_of(name);
+        self.drafts.entry(name.to_string()).or_default().insert_str(at, text);
+        self.set_caret_of(name, at + text.len());
+    }
+
+    fn type_text(&mut self, text: &str) {
+        let Some(name) = self.selected.clone() else { return };
+        self.suggest_at = 0;
+        self.insert_at_caret(&name, text);
+    }
+
+    fn edit_draft(&mut self, key: &KeyEvent) {
+        let Some(name) = self.selected.clone() else { return };
+        let mut text = self.drafts.get(&name).cloned().unwrap_or_default();
+        let mut at = self.caret_of(&name);
+        if !caret::edit(&mut text, &mut at, key) {
+            return;
+        }
+        if self.drafts.get(&name).map(String::as_str).unwrap_or("") != text {
+            self.suggest_at = 0;
+        }
+        self.drafts.insert(name.clone(), text);
+        self.set_caret_of(&name, at);
+    }
+
     fn launch(&mut self, name: &str, doing: String, restore: Option<String>, job: impl FnOnce() -> Outcome + Send + 'static) {
         let Some(tx) = self.tx.clone() else {
             let outcome = job();
@@ -1222,11 +1385,9 @@ impl App {
                             nc.images.push(path);
                             marks.push(crate::paste::mark(nc.images.len()));
                         }
-                        if !nc.prompt.is_empty() && !nc.prompt.ends_with([' ', '\n']) {
-                            nc.prompt.push(' ');
-                        }
-                        nc.prompt.push_str(&marks.join(" "));
-                        nc.prompt.push(' ');
+                        let at = caret::snap(&nc.prompt, nc.caret);
+                        let gap = if at == 0 || nc.prompt[..at].ends_with([' ', '\n']) { "" } else { " " };
+                        nc.insert(&format!("{gap}{} ", marks.join(" ")));
                         nc.field = crate::newchat::Field::Prompt;
                     }
                 }
@@ -1255,12 +1416,10 @@ impl App {
                     list.push(path);
                     marks.push(crate::paste::mark(list.len()));
                 }
-                let draft = self.drafts.entry(name.clone()).or_default();
-                if !draft.is_empty() && !draft.ends_with([' ', '\n']) {
-                    draft.push(' ');
-                }
-                draft.push_str(&marks.join(" "));
-                draft.push(' ');
+                let at = self.caret_of(&name);
+                let before = self.drafts.get(&name).and_then(|d| d[..at].chars().next_back());
+                let gap = if before.is_some_and(|c| c != ' ' && c != '\n') { " " } else { "" };
+                self.insert_at_caret(&name, &format!("{gap}{} ", marks.join(" ")));
             }
             Outcome::Note(text) => {
                 self.say(format!("{name}: {text}"), false);
@@ -1280,6 +1439,7 @@ impl App {
                     let draft = self.drafts.entry(name.clone()).or_default();
                     if draft.is_empty() {
                         *draft = text;
+                        self.tails.remove(&name);
                         if let Some(images) = flown {
                             self.attached.insert(name.clone(), images);
                         }
@@ -1300,12 +1460,14 @@ impl App {
             let attached = self.attached.remove(&name).unwrap_or_default();
             let (text, images) = crate::paste::finish(&text, &attached);
             self.drafts.remove(&name);
+            self.tails.remove(&name);
             self.scrolls.remove(&name);
             self.suggest_at = 0;
             return self.say_with_mode(&name, &seat.place, text, images, None);
         }
         let place = seat.place.clone();
         self.drafts.remove(&name);
+        self.tails.remove(&name);
         self.scrolls.remove(&name);
         self.suggest_at = 0;
         if let Some((line, quiet)) = shell::line_of(&text) {
@@ -1384,6 +1546,8 @@ impl App {
             'e' => {
                 let draft = self.drafts.entry(name.clone()).or_default();
                 *draft = if draft.is_empty() { text } else { format!("{draft}\n{text}") };
+                self.tails.remove(&name);
+                self.back_to_input = false;
                 self.focus = Focus::Input;
                 self.launch(&name, "taking it back".into(), None, move || match seat::unsay(&n, &p, &c) {
                     Ok(()) => Outcome::Sent,
@@ -1399,7 +1563,7 @@ impl App {
     fn key_queue(&mut self, key: KeyEvent) {
         let n = self.transcript().map(|t| t.queued.len()).unwrap_or(0).max(1);
         match key.code {
-            KeyCode::Esc => self.focus = Focus::Chat,
+            KeyCode::Esc => self.leave_aside(),
             KeyCode::Char('j') | KeyCode::Down => self.queue_at = (self.queue_at + 1) % n,
             KeyCode::Char('k') | KeyCode::Up => self.queue_at = (self.queue_at + n - 1) % n,
             KeyCode::Char(c @ ('s' | 'd' | 'e')) => self.queue_action(c),
@@ -1488,6 +1652,7 @@ impl App {
         let attached = self.attached.remove(&name).unwrap_or_default();
         let (text, images) = crate::paste::finish(&text, &attached);
         self.drafts.remove(&name);
+        self.tails.remove(&name);
         self.scrolls.remove(&name);
         self.say_with_mode(&name, &place, text, images, Some("steer"));
     }
@@ -1529,6 +1694,9 @@ impl App {
         let Some((name, _)) = hits.get(self.suggest_at.min(hits.len().saturating_sub(1))).cloned() else { return false };
         if let Some(d) = self.draft_mut() {
             *d = format!("/{name} ");
+        }
+        if let Some(seat) = self.selected.clone() {
+            self.tails.remove(&seat);
         }
         self.suggest_at = 0;
         true
@@ -1618,12 +1786,12 @@ impl App {
                         return self.rebuild();
                     }
                     self.view = View::Chats;
+                    self.focus = Focus::Chat;
                     if !self.filter.is_empty() {
                         self.filter.clear();
                         self.rebuild();
                     }
                     self.switch_to(Some(name));
-                    self.focus = Focus::Chat;
                     return;
                 }
                 let Some((name, view)) = hit else { return };
@@ -1885,7 +2053,7 @@ impl App {
         let Some(p) = self.asking() else { return "" };
         let a = &self.answering;
         if a.id == p.id && a.writing {
-            return "type your answer · enter save · ctrl+v image · ctrl+u clear · esc back to the options";
+            return "type your answer · arrows move · shift+enter new line · enter save · ctrl+v image · ctrl+u clear · esc back to the options";
         }
         if a.id == p.id && a.reviewing(&p) {
             return "enter send · 1-9 change that answer · h back · i write a message instead · esc leave";
@@ -1915,7 +2083,7 @@ impl App {
         let chosen = self.answering.answers(p);
         let name = self.selected.clone().unwrap_or_default();
         self.answering = Answering::default();
-        self.focus = Focus::Chat;
+        self.leave_aside();
         let place = self.seat(&name).map(|s| s.place.clone()).unwrap_or_default();
         let (n, id) = (name.clone(), p.id.clone());
         self.launch(&name, "answering".into(), None, move || match seat::answer(&n, &place, &id, &chosen) {
@@ -1946,7 +2114,14 @@ impl App {
             }
             if let Some(nc) = self.new_chat.as_mut() {
                 nc.field = crate::newchat::Field::Prompt;
-                nc.prompt.push_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                nc.insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
+            }
+            return;
+        }
+        if self.focus == Focus::Answer && self.answering.writing {
+            let step = self.answering.step;
+            if let (Some(typed), Some(at)) = (self.answering.typed.get_mut(step), self.answering.carets.get_mut(step)) {
+                caret::insert(typed, at, &text.replace("\r\n", "\n").replace('\r', "\n"));
             }
             return;
         }
@@ -1960,9 +2135,7 @@ impl App {
                 if let Some(files) = crate::paste::image_paths(&text) {
                     return self.attach_files(files);
                 }
-                if let Some(d) = self.draft_mut() {
-                    d.push_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
-                }
+                self.type_text(&text.replace("\r\n", "\n").replace('\r', "\n"));
             }
         }
     }
@@ -2024,6 +2197,7 @@ impl App {
             if self.focus == Focus::NewChat {
                 if let Some(nc) = self.new_chat.as_mut().filter(|nc| !nc.sending && (!nc.prompt.trim().is_empty() || !nc.images.is_empty())) {
                     nc.prompt.clear();
+                    nc.caret = 0;
                     nc.images.clear();
                     self.cleared_at = Some(Instant::now());
                     return;
@@ -2039,6 +2213,7 @@ impl App {
                 let has_text = !self.draft().is_empty() || self.attached.get(&name).is_some_and(|a| !a.is_empty());
                 if has_text {
                     self.drafts.remove(&name);
+                    self.tails.remove(&name);
                     self.attached.remove(&name);
                     self.suggest_at = 0;
                     self.cleared_at = Some(Instant::now());
@@ -2214,22 +2389,16 @@ impl App {
     fn key_input(&mut self, key: KeyEvent, ctrl: bool, alt: bool) {
         match key.code {
             KeyCode::Esc => self.focus = Focus::Chat,
-            KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
-                if let Some(d) = self.draft_mut() {
-                    d.push('\n');
-                }
-            }
-            KeyCode::Char('j') if ctrl => {
-                if let Some(d) = self.draft_mut() {
-                    d.push('\n');
-                }
-            }
+            KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => self.type_text("\n"),
+            KeyCode::Char('j') if ctrl => self.type_text("\n"),
             KeyCode::Enter if !self.suggestions().is_empty() && !self.typed_whole_command() => {
                 self.complete();
             }
             KeyCode::Enter => self.send(),
             KeyCode::Char('s') if ctrl => self.send_steering(),
             KeyCode::Char('v') if ctrl || alt => self.attach_clipboard(),
+            KeyCode::Char('a') if alt => self.aside_from_input(Focus::Answer),
+            KeyCode::Char('q') if alt => self.aside_from_input(Focus::Queue),
             KeyCode::Down if !self.suggestions().is_empty() => {
                 let n = self.suggestions().len();
                 self.suggest_at = (self.suggest_at + 1) % n;
@@ -2241,32 +2410,9 @@ impl App {
             KeyCode::Tab if !self.suggestions().is_empty() => {
                 self.complete();
             }
-            KeyCode::Backspace if alt || ctrl => self.delete_word(),
-            KeyCode::Char('w') if ctrl => self.delete_word(),
-            KeyCode::Backspace => {
-                self.suggest_at = 0;
-                if let Some(d) = self.draft_mut() {
-                    d.pop();
-                }
-            }
             KeyCode::Tab => self.step_pane(1, true),
             KeyCode::BackTab => self.step_pane(-1, true),
-            KeyCode::Char(c) if !ctrl && !alt => {
-                self.suggest_at = 0;
-                if let Some(d) = self.draft_mut() {
-                    d.push(c);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn delete_word(&mut self) {
-        if let Some(d) = self.draft_mut() {
-            let trimmed = d.trim_end().len();
-            d.truncate(trimmed);
-            let cut = d.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
-            d.truncate(cut);
+            _ => self.edit_draft(&key),
         }
     }
 
@@ -2302,7 +2448,7 @@ impl App {
 
     fn key_answer(&mut self, key: KeyEvent) {
         let Some(p) = self.asking() else {
-            self.focus = Focus::Chat;
+            self.leave_aside();
             return;
         };
         self.answering.fit(&p);
@@ -2312,28 +2458,28 @@ impl App {
         if self.answering.writing {
             match key.code {
                 KeyCode::Esc => self.answering.writing = false,
-                KeyCode::Enter => {
+                KeyCode::Enter if !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
                     self.answering.writing = false;
                     if !self.answering.typed[step].trim().is_empty() || !self.answering.files[step].is_empty() {
                         self.answering.picked[step].clear();
                         self.advance(&p);
                     }
                 }
-                KeyCode::Backspace => {
-                    self.answering.typed[step].pop();
-                }
                 KeyCode::Char('u') if ctrl => self.answering.typed[step].clear(),
                 KeyCode::Char('v') if ctrl => self.attach_to_answer(),
-                KeyCode::Char(c) if !ctrl => self.answering.typed[step].push(c),
-                _ => {}
+                _ => {
+                    let a = &mut self.answering;
+                    caret::edit(&mut a.typed[step], &mut a.carets[step], &key);
+                }
             }
             return;
         }
         if key.code == KeyCode::Esc {
-            self.focus = Focus::Chat;
+            self.leave_aside();
             return;
         }
         if key.code == KeyCode::Char('i') {
+            self.back_to_input = false;
             self.focus = Focus::Input;
             return self.say("write a message: it drops the question and goes as the answer", false);
         }
@@ -2503,12 +2649,8 @@ impl App {
                 self.zoom = !self.zoom;
                 self.sync_panes();
             }
-            "list" => {
-                self.rail = !self.rail;
-                if !self.rail && self.focus == Focus::Rail {
-                    self.focus = Focus::Chat;
-                }
-            }
+            "list" => self.toggle_rail(),
+            "mini" => self.toggle_rail_mini(),
             "tools" => self.show_tools = !self.show_tools,
             "find" => {
                 self.view = View::Chats;
@@ -2555,16 +2697,13 @@ impl App {
             KeyCode::Char('l') | KeyCode::Right if self.focus == Focus::Rail => self.focus = Focus::Chat,
             KeyCode::Char('l') | KeyCode::Right => self.step_pane(1, false),
             KeyCode::Char('h') | KeyCode::Left if self.focus == Focus::Chat => self.step_pane(-1, false),
+            KeyCode::Char('L') => self.shift_chat(1),
+            KeyCode::Char('H') => self.shift_chat(-1),
             KeyCode::Char('z') => {
                 self.zoom = !self.zoom;
                 self.sync_panes();
             }
-            KeyCode::Char('\\') => {
-                self.rail = !self.rail;
-                if !self.rail && self.focus == Focus::Rail {
-                    self.focus = Focus::Chat;
-                }
-            }
+            KeyCode::Char('\\') => self.toggle_rail(),
             KeyCode::Enter | KeyCode::Char('i') | KeyCode::Char('a') => {
                 if self.selected.is_some() {
                     self.focus = if self.pending_questions() > 0 && key.code != KeyCode::Char('i') { Focus::Answer } else { Focus::Input };
@@ -2641,6 +2780,89 @@ mod tests {
         app
     }
 
+    fn press_input(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let alt = mods.contains(KeyModifiers::ALT);
+        app.key_input(KeyEvent::new(code, mods), ctrl, alt);
+    }
+
+    fn typing_in(name: &str) -> App {
+        let mut app = app_with(&[&[name]]);
+        app.selected = Some(name.into());
+        app.transcripts.insert(name.into(), Transcript::open("hive-tui-test-no-such-chat"));
+        app.focus = Focus::Input;
+        for c in "meio do texto".chars() {
+            press_input(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        app
+    }
+
+    #[test]
+    fn alt_a_answers_from_the_draft_and_comes_back_to_it() {
+        let mut app = typing_in("a");
+        let choice = crate::transcript::Choice { label: "sim".into(), description: String::new() };
+        let question = crate::transcript::Question { header: "h".into(), question: "segue?".into(), options: vec![choice], multi: false };
+        app.transcripts.get_mut("a").unwrap().pending = Some(crate::transcript::Pending { id: "q1".into(), questions: vec![question] });
+        press_input(&mut app, KeyCode::Char('a'), KeyModifiers::ALT);
+        assert_eq!(app.focus, Focus::Answer);
+        assert_eq!(app.draft(), "meio do texto");
+        app.key_answer(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Input);
+        press_input(&mut app, KeyCode::Char('a'), KeyModifiers::ALT);
+        app.transcripts.get_mut("a").unwrap().pending = None;
+        app.key_answer(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Input);
+        assert_eq!(app.draft(), "meio do texto");
+        app.focus = Focus::Answer;
+        app.transcripts.get_mut("a").unwrap().pending = None;
+        app.key_answer(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Chat);
+    }
+
+    #[test]
+    fn alt_q_opens_the_queue_from_the_draft_and_comes_back_to_it() {
+        let mut app = typing_in("a");
+        press_input(&mut app, KeyCode::Char('q'), KeyModifiers::ALT);
+        assert_eq!(app.focus, Focus::Input);
+        assert_eq!(app.draft(), "meio do texto");
+        app.transcripts.get_mut("a").unwrap().queued = vec![("c1".into(), "depois".into())];
+        press_input(&mut app, KeyCode::Char('q'), KeyModifiers::ALT);
+        assert_eq!(app.focus, Focus::Queue);
+        app.key_queue(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Input);
+        assert_eq!(app.draft(), "meio do texto");
+    }
+
+    #[test]
+    fn arrows_move_the_caret_inside_the_draft() {
+        let mut app = app_with(&[&["a"]]);
+        app.selected = Some("a".into());
+        app.focus = Focus::Input;
+        let press = |app: &mut App, code: KeyCode, mods: KeyModifiers| {
+            let ctrl = mods.contains(KeyModifiers::CONTROL);
+            let alt = mods.contains(KeyModifiers::ALT);
+            app.key_input(KeyEvent::new(code, mods), ctrl, alt);
+        };
+        for c in "olá mundo".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Left, KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char(','), KeyModifiers::NONE);
+        assert_eq!(app.draft(), "olá, mundo");
+        press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('O'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::End, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(app.draft(), "Olá, mund");
+        press(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('!'), KeyModifiers::NONE);
+        assert_eq!(app.draft(), "O!lá, mund\nx");
+    }
+
     fn after_closing(blocks: &[&[&str]], closing: &str) -> Option<String> {
         let mut app = app_with(blocks);
         app.switch_to(Some(closing.to_string()));
@@ -2685,5 +2907,164 @@ mod tests {
         assert!(!app.rows.iter().any(|r| matches!(r, Row::Header { label, .. } if label == "block 3")));
         app.move_chat("2");
         assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("this chat is already in block 2"));
+    }
+
+    #[test]
+    fn arrows_move_the_caret_in_the_new_chat_prompt() {
+        let mut app = app_with(&[&["zz-a"]]);
+        app.new_chat = Some(crate::newchat::NewChat::new("abc".into(), "b0".into(), 1));
+        app.focus = Focus::NewChat;
+        for code in [KeyCode::Left, KeyCode::Left, KeyCode::Char('X')] {
+            app.key_new_chat(KeyEvent::new(code, KeyModifiers::NONE), false, false);
+        }
+        app.key_new_chat(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), false, false);
+        app.on_paste("pq".into());
+        let nc = app.new_chat.as_ref().unwrap();
+        assert_eq!(nc.prompt, "aX\npqbc");
+        assert_eq!(nc.caret, 5);
+    }
+
+    #[test]
+    fn a_chat_in_no_block_gets_the_next_block() {
+        let mut app = app_with(&[&["zz-a"], &["zz-b"]]);
+        app.seats.push(Seat { name: "zz-c".into(), state: "idle".into(), ..Default::default() });
+        app.seats.push(Seat { name: "zz-kid".into(), by: "zz-a".into(), state: "idle".into(), ..Default::default() });
+        app.rebuild();
+        assert!(app.rows.iter().any(|r| matches!(r, Row::Header { label, .. } if label == "block 3")));
+        assert!(!app.rows.iter().any(|r| matches!(r, Row::Header { label, .. } if label == "outside blocks")));
+        assert_eq!(app.block_seats(crate::places::LOOSE_BLOCK), vec!["zz-c".to_string()]);
+        app.switch_to(Some("zz-c".into()));
+        app.shift_chat(-1);
+        assert_eq!(app.block_seats("b1"), vec!["zz-c".to_string()]);
+    }
+
+    #[test]
+    fn shift_l_and_h_carry_the_chat_across_blocks_and_the_view_follows() {
+        let mut app = app_with(&[&["zz-a", "zz-b"], &["zz-c", "zz-d"]]);
+        app.switch_to(Some("zz-a".into()));
+        app.shift_chat(1);
+        assert_eq!(app.panes(), vec!["zz-b".to_string(), "zz-a".to_string()]);
+        app.shift_chat(1);
+        assert_eq!(app.selected.as_deref(), Some("zz-a"));
+        assert_eq!(app.panes(), vec!["zz-a".to_string(), "zz-d".to_string()]);
+        assert_eq!(app.block_seats("b0"), vec!["zz-b".to_string(), "zz-c".to_string()]);
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("moved to block 2"));
+        app.shift_chat(1);
+        app.shift_chat(1);
+        assert_eq!(app.panes(), vec!["zz-a".to_string()]);
+        assert_eq!(app.block_seats("b1"), vec!["zz-d".to_string()]);
+        app.shift_chat(1);
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("this chat is already the last one"));
+        app.shift_chat(-1);
+        assert_eq!(app.panes(), vec!["zz-a".to_string()]);
+        assert_eq!(app.blocks_now()[2].keys, vec!["zz-d".to_string()]);
+        app.shift_chat(-1);
+        assert_eq!(app.panes(), vec!["zz-b".to_string(), "zz-a".to_string()]);
+        assert_eq!(app.block_seats("b1"), vec!["zz-c".to_string()]);
+        app.shift_chat(-1);
+        app.shift_chat(-1);
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("this chat is already the first one"));
+        assert_eq!(app.panes(), vec!["zz-a".to_string(), "zz-b".to_string()]);
+    }
+
+    #[test]
+    fn responsive_width_spills_block_1_overflow_to_block_2_and_restores() {
+        let mut app = app_with(&[&["zz-a", "zz-b", "zz-c", "zz-d"], &["zz-e"]]);
+        app.set_width(312);
+        assert_eq!(app.block_cap(), Some(4));
+        assert_eq!(app.panes(), vec!["zz-a", "zz-b", "zz-c", "zz-d"]);
+
+        app.switch_to(Some("zz-d".into()));
+        app.set_width(309);
+        assert_eq!(app.block_cap(), Some(3));
+        assert_eq!(app.blocks_now()[0].keys, vec!["zz-a", "zz-b", "zz-c"]);
+        assert_eq!(app.blocks_now()[1].keys, vec!["zz-d", "zz-e"]);
+        assert_eq!(app.selected.as_deref(), Some("zz-d"));
+        assert_eq!(app.panes(), vec!["zz-d", "zz-e"]);
+
+        app.set_width(312);
+        assert_eq!(app.blocks_now()[0].keys, vec!["zz-a", "zz-b", "zz-c", "zz-d"]);
+        assert_eq!(app.blocks_now()[1].keys, vec!["zz-e"]);
+        assert_eq!(app.panes(), vec!["zz-a", "zz-b", "zz-c", "zz-d"]);
+
+        app.switch_to(Some("zz-a".into()));
+        app.set_width(379);
+        assert_eq!(app.block_cap(), Some(5));
+        assert_eq!(app.target_for_new(), ("b0".to_string(), 1));
+    }
+
+    #[test]
+    fn sub_chat_squeezes_inside_its_parent_block_without_spilling() {
+        let mut app = app_with(&[&["zz-a", "zz-b", "zz-c", "zz-d"]]);
+        app.seats.push(Seat { name: "zz-sub".into(), by: "zz-a".into(), state: "idle".into(), ..Default::default() });
+        app.set_width(312);
+        app.rebuild();
+        assert_eq!(app.panes(), vec!["zz-a", "zz-b", "zz-c", "zz-d"]);
+
+        app.switch_to(Some("zz-sub".into()));
+        assert_eq!(app.panes(), vec!["zz-a", "zz-b", "zz-c", "zz-d", "zz-sub"]);
+        assert_eq!(app.blocks_now().len(), 1);
+    }
+
+    #[test]
+    fn toggling_rail_and_moving_chats_respect_current_width() {
+        let mut app = app_with(&[&["zz-a", "zz-b", "zz-c", "zz-d"]]);
+        app.set_width(300);
+        assert_eq!(app.block_cap(), Some(3));
+        assert_eq!(app.blocks_now().len(), 2);
+        assert_eq!(app.blocks_now()[1].keys, vec!["zz-d"]);
+
+        app.toggle_rail();
+        assert_eq!(app.block_cap(), Some(4));
+        assert_eq!(app.blocks_now().len(), 1);
+        assert_eq!(app.panes(), vec!["zz-a", "zz-b", "zz-c", "zz-d"]);
+
+        app.toggle_rail();
+        app.switch_to(Some("zz-d".into()));
+        app.move_chat("1");
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("block 1 is full at this width"));
+        assert_eq!(app.blocks_now()[1].keys, vec!["zz-d"]);
+    }
+
+    #[test]
+    fn space_l_minimizes_rail_to_thin_strip_and_frees_block_width() {
+        let mut app = app_with(&[&["zz-a", "zz-b", "zz-c", "zz-d"]]);
+        app.loaded = true;
+        app.set_width(284);
+        assert_eq!(app.block_cap(), Some(3));
+        assert_eq!(app.blocks_now().len(), 2);
+
+        app.leader_run("mini");
+        assert!(app.rail && app.rail_mini && app.rail_is_mini());
+        assert_eq!(app.block_cap(), Some(4));
+        assert_eq!(app.blocks_now().len(), 1);
+        assert_eq!(app.panes(), vec!["zz-a", "zz-b", "zz-c", "zz-d"]);
+
+        let backend = ratatui::backend::TestBackend::new(284, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rail_row = |y: u16| (0..8).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        assert_eq!(rail_row(0), " hive   ");
+        assert_eq!(rail_row(1), " ─────  ");
+        assert_eq!(rail_row(2), " B1 ◂   ");
+        assert_eq!(rail_row(3), "▌ · 1   ");
+        assert_eq!(app.rail_hits.len(), 4);
+        assert!(app.rail_hits.iter().all(|(r, _)| r.width == 7 && r.height == 1));
+        assert_eq!(app.views["zz-a"].area.x, 8);
+
+        app.focus = Focus::Filter;
+        assert!(!app.rail_is_mini());
+        app.focus = Focus::Chat;
+        assert!(app.rail_is_mini());
+
+        app.toggle_rail();
+        assert!(!app.rail);
+        app.leader_run("mini");
+        assert!(app.rail && app.rail_is_mini());
+
+        app.leader_run("mini");
+        assert!(app.rail && !app.rail_mini);
+        assert_eq!(app.block_cap(), Some(3));
     }
 }
