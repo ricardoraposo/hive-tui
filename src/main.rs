@@ -60,18 +60,21 @@ fn watch_prs(tx: mpsc::Sender<Msg>) {
     }
 }
 
+fn watch_limits(tx: mpsc::Sender<Msg>) {
+    let socket = paths::hive_socket();
+    loop {
+        let limits = api::get(&socket, "/api/limits").unwrap_or_default();
+        if tx.send(Msg::Limits(limits)).is_err() {
+            return;
+        }
+        thread::sleep(LIMITS_EVERY);
+    }
+}
+
 fn watch(tx: mpsc::Sender<Msg>, wake: Arc<AtomicBool>) {
     let socket = paths::hive_socket();
     let mut layout_at: Option<Instant> = None;
-    let mut limits_at: Option<Instant> = None;
     loop {
-        if limits_at.is_none_or(|at| at.elapsed() >= LIMITS_EVERY) {
-            limits_at = Some(Instant::now());
-            let limits = api::get(&socket, "/api/limits").unwrap_or_default();
-            if tx.send(Msg::Limits(limits)).is_err() {
-                return;
-            }
-        }
         if tx.send(Msg::Seats(api::fetch_seats(&socket))).is_err() {
             return;
         }
@@ -124,6 +127,10 @@ fn main() {
         let wake = wake.clone();
         let tx = tx.clone();
         thread::spawn(move || watch(tx, wake));
+    }
+    {
+        let tx = tx.clone();
+        thread::spawn(move || watch_limits(tx));
     }
     {
         let tx = tx.clone();
