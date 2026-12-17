@@ -19,7 +19,7 @@ const WORKING: Color = Color::Rgb(242, 185, 68);
 const DONE: Color = Color::Rgb(152, 195, 121);
 const NARRATION: Color = Color::Rgb(132, 138, 150);
 
-fn glyph(seat: &Seat, tick: u64) -> Span<'static> {
+pub fn glyph(seat: &Seat, tick: u64) -> Span<'static> {
     if seat.needs_you() {
         return Span::styled("●", Style::default().fg(NEEDS).add_modifier(Modifier::BOLD));
     }
@@ -32,7 +32,7 @@ fn glyph(seat: &Seat, tick: u64) -> Span<'static> {
     }
 }
 
-fn state_word(seat: &Seat) -> &'static str {
+pub fn state_word(seat: &Seat) -> &'static str {
     if seat.needs_you() {
         return "needs you";
     }
@@ -862,6 +862,21 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
         all = app.block_seats(&nc.target);
         all.push(NEW_PANE.to_string());
     }
+    let side_width = crate::side::width_for(panes_area.width).filter(|_| app.zoom && app.new_chat.is_none() && all.len() == 1 && app.seat(&all[0]).is_some());
+    let panes_area = match side_width {
+        Some(w) => {
+            let [side, rest] = Layout::horizontal([Constraint::Length(w), Constraint::Min(20)]).areas(panes_area);
+            draw_side(f, app, &all[0].clone(), side);
+            rest
+        }
+        None => {
+            app.side_hits.clear();
+            if app.focus == Focus::Rail && app.zoom {
+                app.focus = Focus::Chat;
+            }
+            panes_area
+        }
+    };
     if all.is_empty() {
         let text = if app.loaded { "  no chat picked" } else { "" };
         f.render_widget(Paragraph::new(Line::styled(text, Style::default().fg(DIM))), panes_area);
@@ -887,6 +902,22 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
         }
     }
     draw_hints(f, app, hints, all.len());
+}
+
+fn draw_side(f: &mut Frame, app: &mut App, name: &str, area: Rect) {
+    let Some(seat) = app.seat(name).cloned() else { return };
+    let side = crate::side::build(&app.seats, app.prs.as_deref().unwrap_or(&[]), name);
+    app.side_at = app.side_at.min(side.items.len().saturating_sub(1));
+    let cx = crate::side::Ctx {
+        seats: &app.seats,
+        prs_loaded: app.prs.is_some(),
+        context_pct: app.context.get(name).and_then(|c| c.pct),
+        tick: app.tick,
+        focused: app.focus == Focus::Rail,
+        cursor: app.side_at,
+    };
+    let drawn = crate::side::draw(f, area, &seat, &side, &cx);
+    app.side_hits = drawn.hits;
 }
 
 const NEW_PANE: &str = "\u{0}new";
@@ -1406,7 +1437,8 @@ fn draw_hints(f: &mut Frame, app: &App, hints: Rect, panes: usize) {
         Focus::Pick => "j/k or ctrl+n/p move · enter or 1-9 pick · esc back",
         Focus::Command => "",
         Focus::Queue => "j/k or ctrl+n/p move · s or enter steer it in now · d drop · e edit · esc back",
-        Focus::Chat if app.zoom => "z back to the block · j/k scroll · h/l other chat · space n/p blocks · i write · ? help",
+        Focus::Rail if app.zoom => "j/k move · enter go to the sub chat or the PR's chat · o open the PR on GitHub · tab or esc back to the chat · z back to the block",
+        Focus::Chat if app.zoom => "z back to the block · tab side panel · j/k scroll · h/l other chat · ] [ sub chats · i write · ? help",
         Focus::Chat if panes > 1 => "j/k scroll · h/l other chat, then the next block · H/L carry it · space n/p blocks · ] [ sub chats · i write · z full screen · ? help",
         Focus::Chat => "j/k scroll · h/l other block · space n/p blocks · ] [ sub chats · i write · z full screen · ? help",
         Focus::Rail => "click a chat · j/k scroll · space n/p blocks · i write · space leader · / find · : commands · ? help · :q close",
@@ -1481,7 +1513,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("g / G", "top / follow the end"),
         ("tab", "next chat of the block, going round"),
         ("H / L", "carry the chat left / right; at the edge it swaps with the next block's chat"),
-        ("z", "full screen for this chat, z again to go back"),
+        ("z", "full screen for this chat, with its PRs and sub chats on the left; z again to go back"),
+        ("tab in full screen", "walk the side: enter goes to the sub chat or the PR's chat, o opens the PR, esc back"),
         ("space l", "minimize or expand the list"),
         ("\\", "hide or show the list"),
         ("esc", "back to the list"),

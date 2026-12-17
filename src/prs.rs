@@ -150,7 +150,7 @@ impl Pr {
         if self.ci == "none" { "no ci".into() } else { self.ci_detail.clone() }
     }
 
-    fn mark(&self) -> (&'static str, Color) {
+    pub fn mark(&self) -> (&'static str, Color) {
         if self.gone() {
             return ("✓", DIM);
         }
@@ -165,7 +165,7 @@ impl Pr {
         }
     }
 
-    fn place_in(&self, room: usize) -> String {
+    pub fn place_in(&self, room: usize) -> String {
         let number = format!("#{}", self.number);
         let repo = self.repo.rsplit('/').next().unwrap_or(&self.repo);
         format!("{}{number}", render::clip(repo, room.saturating_sub(number.width())))

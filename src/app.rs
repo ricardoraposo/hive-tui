@@ -132,6 +132,8 @@ pub struct App {
     pub filter: String,
     pub scrolls: HashMap<String, usize>,
     pub zoom: bool,
+    pub side_at: usize,
+    pub side_hits: Vec<(ratatui::layout::Rect, usize)>,
     pub rail: bool,
     pub rail_mini: bool,
     pub show_tools: bool,
@@ -235,6 +237,8 @@ impl App {
             filter: String::new(),
             scrolls: HashMap::new(),
             zoom: false,
+            side_at: 0,
+            side_hits: Vec::new(),
             rail: true,
             rail_mini: false,
             show_tools: true,
@@ -1996,6 +2000,14 @@ impl App {
                     self.viewer = None;
                     return;
                 }
+                if let Some((_, i)) = self.side_hits.iter().find(|(r, _)| at(r)).cloned() {
+                    if self.focus == Focus::NewChat {
+                        return;
+                    }
+                    self.focus = Focus::Rail;
+                    self.side_at = i;
+                    return self.side_open(i, false);
+                }
                 if let Some((_, name)) = self.rail_hits.iter().find(|(r, _)| at(r)).cloned() {
                     if self.focus == Focus::NewChat {
                         return;
@@ -2877,10 +2889,7 @@ impl App {
                     self.say("nothing waiting in this chat's queue", false);
                 }
             }
-            "zoom" => {
-                self.zoom = !self.zoom;
-                self.sync_panes();
-            }
+            "zoom" => self.toggle_zoom(),
             "list" => self.toggle_rail(),
             "mini" => self.toggle_rail_mini(),
             "tools" => self.show_tools = !self.show_tools,
@@ -2912,7 +2921,66 @@ impl App {
         }
     }
 
+    fn toggle_zoom(&mut self) {
+        self.zoom = !self.zoom;
+        self.side_at = 0;
+        if self.focus == Focus::Rail {
+            self.focus = Focus::Chat;
+        }
+        self.sync_panes();
+    }
+
+    fn side_items(&self) -> Vec<crate::side::Item> {
+        let Some(name) = self.selected.as_deref() else { return Vec::new() };
+        crate::side::build(&self.seats, self.prs.as_deref().unwrap_or(&[]), name).items
+    }
+
+    fn side_open(&mut self, at: usize, github: bool) {
+        use crate::side::Item;
+        let Some(item) = self.side_items().get(at).cloned() else { return };
+        match item {
+            Item::Parent(name) | Item::Sub { name, .. } => {
+                if github {
+                    return self.say("o opens a pull request · enter goes to the chat", false);
+                }
+                self.switch_to(Some(name));
+                self.side_at = 0;
+            }
+            Item::Pr(p) => {
+                let elsewhere = !p.session.is_empty() && self.selected.as_deref() != Some(p.session.as_str()) && self.seat(&p.session).is_some();
+                if elsewhere && !github {
+                    self.switch_to(Some(p.session.clone()));
+                    self.side_at = 0;
+                } else if !p.url.is_empty() {
+                    self.open_link(&p.url);
+                }
+            }
+        }
+    }
+
+    fn key_side(&mut self, key: KeyEvent) -> bool {
+        let n = self.side_items().len();
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down if n > 0 => self.side_at = (self.side_at + 1).min(n - 1),
+            KeyCode::Char('k') | KeyCode::Up => self.side_at = self.side_at.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => self.side_at = 0,
+            KeyCode::Char('G') | KeyCode::End => self.side_at = n.saturating_sub(1),
+            KeyCode::Enter => self.side_open(self.side_at, false),
+            KeyCode::Char('o') => self.side_open(self.side_at, true),
+            KeyCode::Tab | KeyCode::Esc | KeyCode::Char('l') | KeyCode::Right => self.focus = Focus::Chat,
+            _ => return false,
+        }
+        true
+    }
+
     fn key_normal(&mut self, key: KeyEvent) {
+        if self.zoom && self.focus == Focus::Rail && self.key_side(key) {
+            return;
+        }
+        if self.zoom && self.focus == Focus::Chat && key.code == KeyCode::Tab && !self.side_hits.is_empty() {
+            self.focus = Focus::Rail;
+            return;
+        }
         match key.code {
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('v') | KeyCode::Char('V') if self.focus == Focus::Chat => self.start_visual(),
@@ -2931,10 +2999,7 @@ impl App {
             KeyCode::Char('h') | KeyCode::Left if self.focus == Focus::Chat => self.step_pane(-1, false),
             KeyCode::Char('L') => self.shift_chat(1),
             KeyCode::Char('H') => self.shift_chat(-1),
-            KeyCode::Char('z') => {
-                self.zoom = !self.zoom;
-                self.sync_panes();
-            }
+            KeyCode::Char('z') => self.toggle_zoom(),
             KeyCode::Char('\\') => self.toggle_rail(),
             KeyCode::Enter | KeyCode::Char('i') | KeyCode::Char('a') => {
                 if self.selected.is_some() {
@@ -3256,6 +3321,59 @@ mod tests {
         app.move_chat("1");
         assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("block 1 is full at this width"));
         assert_eq!(app.blocks_now()[1].keys, vec!["zz-d"]);
+    }
+
+    #[test]
+    fn zoom_shows_a_side_with_the_session_prs_and_sub_chats_and_tab_walks_it() {
+        let mut app = app_with(&[&["zz-boss"]]);
+        app.loaded = true;
+        app.seats[0].title = "Painel de sessão no zoom".into();
+        app.seats[0].agent = "claude".into();
+        app.seats[0].model = "opus".into();
+        app.seats[0].repo = "o/hive-tui".into();
+        app.seats[0].branch = "side-panel".into();
+        app.seats.push(Seat { name: "zz-kid".into(), title: "Backend da rota".into(), by: "zz-boss".into(), state: "working".into(), model: "sonnet".into(), ..Default::default() });
+        app.seats.push(Seat { name: "zz-grand".into(), title: "Testes".into(), by: "zz-kid".into(), state: "done".into(), ..Default::default() });
+        app.prs = Some(vec![
+            crate::prs::Pr { key: "o/api#12".into(), repo: "o/api".into(), number: 12, title: "feat: side panel".into(), state: "open".into(), ci: "failed".into(), session: "zz-boss".into(), ..Default::default() },
+            crate::prs::Pr { key: "o/api#13".into(), repo: "o/api".into(), number: 13, title: "fix: route".into(), state: "open".into(), ci: "running".into(), session: "zz-kid".into(), ..Default::default() },
+        ]);
+        app.rebuild();
+        app.switch_to(Some("zz-boss".into()));
+        app.set_width(140);
+        app.toggle_zoom();
+        let backend = ratatui::backend::TestBackend::new(140, 34);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let screen: Vec<String> = (0..34).map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect();
+        if std::env::var_os("SHOW_SIDE").is_some() {
+            eprintln!("{}", screen.join("\n"));
+        }
+        let all = screen.join("\n");
+        for want in ["SESSION", "Painel de sessão no zoom", "PULL REQUESTS", "api#12", "a check failed", "api#13", "checks running · Backend da rota", "SUB CHATS", "Testes", "⎇ side-panel"] {
+            assert!(all.contains(want), "missing {want}\n{all}");
+        }
+        assert!(app.views["zz-boss"].area.x >= 40);
+        assert!(!app.side_hits.is_empty());
+
+        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Rail);
+        let kid_at = app.side_items().iter().position(|i| matches!(i, crate::side::Item::Sub { name, .. } if name == "zz-kid")).unwrap();
+        for _ in 0..kid_at {
+            app.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        }
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.selected.as_deref(), Some("zz-kid"));
+        assert!(app.zoom);
+        assert_eq!(app.focus, Focus::Rail);
+        assert_eq!(app.side_items().first(), Some(&crate::side::Item::Parent("zz-boss".into())));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.selected.as_deref(), Some("zz-boss"));
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Chat);
+        app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert!(!app.zoom);
     }
 
     #[test]

@@ -135,6 +135,13 @@ runs one thing or opens a group; `backspace` goes up, `esc` leaves.
 
 The map lives in `src/leader.rs`.
 
+In zoom (`z`), a side panel on the left shows the session (title, state, model,
+branch, context), the pull requests opened by the chat or its sub chats, and the
+sub chats in a tree. `tab` walks it: `enter` goes to a sub chat (the first row
+then goes back to the parent) or to the chat that opened a PR, `o` opens the PR
+on GitHub, `esc` returns to the chat. A click does the same as `enter`. The
+panel hides below 80 columns.
+
 ## The command line
 
 `:` outside the message box opens a command line at the bottom, as in vim. `tab` completes, `↑` brings back earlier commands.

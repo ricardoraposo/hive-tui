@@ -21,6 +21,7 @@ mod paste;
 mod search;
 mod seat;
 mod shell;
+mod side;
 mod transcript;
 mod ui;
 mod views;
