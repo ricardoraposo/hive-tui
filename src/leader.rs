@@ -7,6 +7,7 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("u", "usage and limits", "usage"),
     ("P", "providers", "providers"),
     ("g", "pull requests", "prs"),
+    ("w", "worktrees", "worktrees"),
     ("q", "queue of this chat", "queue"),
     ("x", "close this chat", "close"),
     ("z", "full screen for this chat / back", "zoom"),
@@ -92,7 +93,8 @@ mod tests {
         assert!(matches!(step("b2"), Step::Run("block 2")));
         assert!(matches!(step("cm"), Step::Run("model")));
         assert!(matches!(step("l"), Step::Run("mini")));
-        assert!(matches!(step("w"), Step::Miss));
+        assert!(matches!(step("w"), Step::Run("worktrees")));
+        assert!(matches!(step("y"), Step::Miss));
         assert!(matches!(step("bw"), Step::Miss));
         assert_eq!(choices("m").len(), 3);
         assert!(choices("").iter().any(|(k, _)| *k == " "));

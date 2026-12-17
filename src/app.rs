@@ -25,7 +25,7 @@ pub enum Focus {
     NewChat,
 }
 
-pub const COMMANDS: [(&str, &str); 27] = [
+pub const COMMANDS: [(&str, &str); 28] = [
     ("q", "close the hive tui (also :q! :qa :wq :x, or ZZ)"),
     ("new", "new chat panel: :new [prompt]"),
     ("history", "closed chats, to open again: :history [words]"),
@@ -35,6 +35,7 @@ pub const COMMANDS: [(&str, &str); 27] = [
     ("usage", "usage and limits"),
     ("providers", "providers"),
     ("prs", "pull requests the hive watches"),
+    ("worktrees", "worktrees on this machine, to sweep the idle ones"),
     ("chats", "back to the chats"),
     ("mode", "mid-turn messages: :mode smart | queue | steer"),
     ("model", "model of the chat in focus: :model sonnet"),
@@ -61,6 +62,7 @@ pub enum View {
     Usage,
     Providers,
     Prs,
+    Worktrees,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +80,10 @@ pub enum Msg {
     Usage(Result<serde_json::Value, String>),
     Providers(Result<serde_json::Value, String>),
     Prs(Result<Vec<crate::prs::Pr>, String>),
+    WorktreeBrief(Option<crate::worktrees::Brief>),
+    Worktrees(Result<crate::worktrees::Report, String>),
+    Swept(Result<crate::worktrees::Swept, String>),
+    TreeGone(Result<(), String>),
     Updated(Result<String, String>),
     Image(String, Result<image::DynamicImage, String>),
     Spawned(Result<String, String>),
@@ -183,6 +189,14 @@ pub struct App {
     pub providers: Option<serde_json::Value>,
     pub prs: Option<Vec<crate::prs::Pr>>,
     pub pr_at: usize,
+    pub wt_brief: Option<crate::worktrees::Brief>,
+    pub wt: Option<crate::worktrees::Report>,
+    pub wt_pick: String,
+    pub wt_hours: u64,
+    pub wt_ask: Option<crate::worktrees::Ask>,
+    pub wt_busy: Option<String>,
+    pub wt_asked: Option<Instant>,
+    pub wt_loading: bool,
     pub provider_at: usize,
     pub updating: Option<String>,
     pub armed_update: Option<Instant>,
@@ -278,6 +292,14 @@ impl App {
             providers: None,
             prs: None,
             pr_at: 0,
+            wt_brief: None,
+            wt: None,
+            wt_pick: String::new(),
+            wt_hours: 1,
+            wt_ask: None,
+            wt_busy: None,
+            wt_asked: None,
+            wt_loading: false,
             provider_at: 0,
             updating: None,
             armed_update: None,
@@ -415,6 +437,42 @@ impl App {
             }
             Msg::Prs(Err(e)) if self.view == View::Prs => self.say(format!("pull requests: {e}"), true),
             Msg::Prs(Err(_)) => {}
+            Msg::WorktreeBrief(brief) => self.wt_brief = brief,
+            Msg::Worktrees(got) => {
+                self.wt_loading = false;
+                match got {
+                    Ok(report) => {
+                        let list = crate::worktrees::ordered(&report.trees);
+                        if !list.iter().any(|t| t.path == self.wt_pick) {
+                            self.wt_pick = list.first().map(|t| t.path.clone()).unwrap_or_default();
+                        }
+                        self.wt = Some(report);
+                    }
+                    Err(e) if self.view == View::Worktrees => self.say(format!("worktrees: {e}"), true),
+                    Err(_) => {}
+                }
+            }
+            Msg::Swept(result) => {
+                self.wt_busy = None;
+                match result {
+                    Ok(s) if s.removed == 0 && s.kept == 0 => self.say("nothing to sweep", false),
+                    Ok(s) => {
+                        let kept = if s.kept > 0 { format!(" · {} kept", s.kept) } else { String::new() };
+                        let gone = if s.removed == 1 { "1 worktree".to_string() } else { format!("{} worktrees", s.removed) };
+                        self.say(format!("swept {gone} · freed {}{kept}", crate::worktrees::size(s.freed)), false);
+                    }
+                    Err(e) => self.say(format!("sweep: {e}"), true),
+                }
+                self.fetch_worktrees(true);
+            }
+            Msg::TreeGone(result) => {
+                self.wt_busy = None;
+                match result {
+                    Ok(()) => self.say("worktree deleted · the branch stays", false),
+                    Err(e) => self.say(format!("delete: {e}"), true),
+                }
+                self.fetch_worktrees(true);
+            }
             Msg::Updated(result) => {
                 self.updating = None;
                 match result {
@@ -441,6 +499,7 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        self.tick_worktrees();
         self.tick_mcp();
         if let Some(asked) = self.history.as_mut().and_then(|h| h.deep_now()) {
             self.spawn_fetch(move || {
@@ -1612,8 +1671,110 @@ impl App {
             View::Usage if self.usage_at.is_none_or(|at| at.elapsed() > Duration::from_secs(300)) => self.fetch_usage(false),
             View::Providers => self.fetch_providers(false),
             View::Prs => self.fetch_prs(),
+            View::Worktrees => self.fetch_worktrees(false),
             _ => {}
         }
+    }
+
+    fn fetch_worktrees(&mut self, force: bool) {
+        self.wt_asked = Some(Instant::now());
+        self.wt_loading = true;
+        let hours = self.wt_hours;
+        self.spawn_fetch(move || Msg::Worktrees(crate::worktrees::fetch(&crate::paths::hive_socket(), hours, force)));
+    }
+
+    fn tick_worktrees(&mut self) {
+        if self.view != View::Worktrees || self.wt_loading {
+            return;
+        }
+        let beat = if self.wt.as_ref().is_some_and(|r| r.measuring) { crate::worktrees::MEASURING_BEAT } else { crate::worktrees::BEAT };
+        if self.wt_asked.is_none_or(|at| at.elapsed() >= beat) {
+            self.fetch_worktrees(false);
+        }
+    }
+
+    fn picked_tree(&self) -> Option<crate::worktrees::Tree> {
+        self.wt.as_ref().and_then(|r| r.trees.iter().find(|t| t.path == self.wt_pick).cloned())
+    }
+
+    fn step_tree(&mut self, to: impl Fn(usize, usize) -> usize) {
+        let Some(report) = self.wt.as_ref() else { return };
+        let list = crate::worktrees::ordered(&report.trees);
+        if list.is_empty() {
+            return;
+        }
+        let at = list.iter().position(|t| t.path == self.wt_pick).unwrap_or(0);
+        self.wt_pick = list[to(at, list.len()).min(list.len() - 1)].path.clone();
+    }
+
+    fn ask_worktrees(&mut self, ask: crate::worktrees::Ask) {
+        if let Some(word) = &self.wt_busy {
+            let word = word.split(' ').next().unwrap_or("working").to_string();
+            return self.say(format!("still {word} · wait for it to end"), false);
+        }
+        self.wt_ask = Some(ask);
+    }
+
+    fn run_worktrees(&mut self, ask: crate::worktrees::Ask) {
+        use crate::worktrees::Ask;
+        let socket = crate::paths::hive_socket();
+        match ask {
+            Ask::Sweep { hours } | Ask::Stale { hours } => {
+                self.wt_busy = Some("sweeping… the list follows as each folder goes".into());
+                self.spawn_fetch(move || Msg::Swept(crate::worktrees::sweep(&socket, hours)));
+            }
+            Ask::Remove { path, force } => {
+                self.wt_busy = Some(format!("deleting {path}"));
+                self.spawn_fetch(move || Msg::TreeGone(crate::worktrees::remove(&socket, &path, force)));
+            }
+        }
+    }
+
+    fn key_worktrees(&mut self, key: KeyEvent) -> bool {
+        use crate::worktrees::Ask;
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => self.step_tree(|at, _| at + 1),
+            KeyCode::Char('k') | KeyCode::Up => self.step_tree(|at, _| at.saturating_sub(1)),
+            KeyCode::Char('g') | KeyCode::Home => self.step_tree(|_, _| 0),
+            KeyCode::Char('G') | KeyCode::End => self.step_tree(|_, n| n - 1),
+            KeyCode::Char('r') => {
+                self.say("asking the repos again", false);
+                self.fetch_worktrees(true);
+            }
+            KeyCode::Char('h') => {
+                let hours = crate::worktrees::HOURS;
+                let at = hours.iter().position(|h| *h == self.wt_hours).unwrap_or(0);
+                self.wt_hours = hours[(at + 1) % hours.len()];
+                self.say(format!("idle after {} hour{}", self.wt_hours, if self.wt_hours == 1 { "" } else { "s" }), false);
+                self.fetch_worktrees(false);
+            }
+            KeyCode::Char('y') => {
+                if let Some(t) = self.picked_tree() {
+                    let how = crate::select::copy(&t.path);
+                    self.say(format!("path copied with {how}"), false);
+                }
+            }
+            KeyCode::Char('s') => match self.wt.as_ref().map(|r| r.sweep) {
+                Some(n) if n > 0 => self.ask_worktrees(Ask::Sweep { hours: self.wt_hours }),
+                Some(_) => self.say("nothing to sweep · what is left holds work or has a chat in it", false),
+                None => {}
+            },
+            KeyCode::Char('S') => match self.wt.as_ref().map(|r| (r.stale, r.stale_hours)) {
+                Some((n, hours)) if n > 0 => self.ask_worktrees(Ask::Stale { hours }),
+                Some((_, hours)) => self.say(format!("no worktree untouched for {}+ days", hours / 24), false),
+                None => {}
+            },
+            KeyCode::Char('d') => {
+                let Some(t) = self.picked_tree() else { return true };
+                if !t.seat.is_empty() {
+                    self.say(format!("{} is working in it · close that chat first", t.seat), true);
+                } else {
+                    self.ask_worktrees(Ask::Remove { path: t.path.clone(), force: !t.keep.is_empty() });
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn fetch_prs(&self) {
@@ -1659,6 +1820,9 @@ impl App {
 
     fn key_view(&mut self, key: KeyEvent) {
         if self.view == View::Prs && self.key_prs(key) {
+            return;
+        }
+        if self.view == View::Worktrees && self.key_worktrees(key) {
             return;
         }
         match key.code {
@@ -2229,6 +2393,14 @@ impl App {
         self.touched = true;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if let Some(ask) = self.wt_ask.take() {
+            if key.code == KeyCode::Char('y') && !ctrl && !alt && self.view == View::Worktrees {
+                self.run_worktrees(ask);
+            } else {
+                self.say("kept, nothing was deleted", false);
+            }
+            return;
+        }
         if self.history.is_some() {
             return self.key_history(key, ctrl);
         }
@@ -2672,6 +2844,7 @@ impl App {
             "usage" => self.open_view(View::Usage),
             "providers" => self.open_view(View::Providers),
             "prs" | "pr" | "pulls" => self.open_view(View::Prs),
+            "worktrees" | "worktree" | "wt" | "trees" => self.open_view(View::Worktrees),
             "chats" => self.view = View::Chats,
             "mode" => match arg.as_str() {
                 "smart" | "auto" | "queue" | "steer" => {
@@ -3125,5 +3298,65 @@ mod tests {
         app.leader_run("mini");
         assert!(app.rail && !app.rail_mini);
         assert_eq!(app.block_cap(), Some(3));
+    }
+
+    fn worktrees_app() -> App {
+        let mut app = app_with(&[&["zz-a"]]);
+        app.view = View::Worktrees;
+        let report = crate::worktrees::parse(&serde_json::json!({
+            "hours": 1, "idle": 2, "sweep": 1, "stale": 0, "staleHours": 72, "sized": true, "bytes": 30, "idleBytes": 10,
+            "trees": [
+                { "repo": "api", "path": "/hub/.worktrees/a", "branch": "feat-a", "idle": true, "sweep": true, "bytes": 10 },
+                { "repo": "api", "path": "/hub/.worktrees/b", "branch": "feat-b", "idle": true, "keep": "loose", "loose": 2, "bytes": 20 },
+                { "repo": "web", "path": "/hub/.worktrees/c", "branch": "feat-c", "seat": "zz-a", "keep": "seat", "bytes": 0 }
+            ]
+        }));
+        app.on_msg(Msg::Worktrees(Ok(report)));
+        app
+    }
+
+    fn press(app: &mut App, c: char) {
+        app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn sweeping_worktrees_asks_first_and_only_y_runs_it() {
+        use crate::worktrees::Ask;
+        let mut app = worktrees_app();
+        assert_eq!(app.wt_pick, "/hub/.worktrees/b");
+        press(&mut app, 's');
+        assert_eq!(app.wt_ask, Some(Ask::Sweep { hours: 1 }));
+        press(&mut app, 'n');
+        assert!(app.wt_ask.is_none() && app.wt_busy.is_none());
+        press(&mut app, 's');
+        press(&mut app, 'y');
+        assert!(app.wt_ask.is_none() && app.wt_busy.is_some());
+        press(&mut app, 's');
+        assert!(app.wt_ask.is_none(), "no second sweep while one runs");
+        app.on_msg(Msg::Swept(Ok(crate::worktrees::Swept { removed: 1, kept: 1, freed: 10 })));
+        assert!(app.wt_busy.is_none());
+        assert!(app.status.as_ref().is_some_and(|(text, _, _)| text.starts_with("swept 1 worktree")));
+    }
+
+    #[test]
+    fn deleting_one_worktree_forces_only_what_holds_work_and_never_a_chat_folder() {
+        use crate::worktrees::Ask;
+        let mut app = worktrees_app();
+        press(&mut app, 'd');
+        assert_eq!(app.wt_ask, Some(Ask::Remove { path: "/hub/.worktrees/b".into(), force: true }));
+        press(&mut app, 'x');
+        press(&mut app, 'j');
+        assert_eq!(app.wt_pick, "/hub/.worktrees/a");
+        press(&mut app, 'd');
+        assert_eq!(app.wt_ask, Some(Ask::Remove { path: "/hub/.worktrees/a".into(), force: false }));
+        press(&mut app, 'x');
+        press(&mut app, 'G');
+        assert_eq!(app.wt_pick, "/hub/.worktrees/c");
+        press(&mut app, 'd');
+        assert!(app.wt_ask.is_none());
+        press(&mut app, 'S');
+        assert!(app.wt_ask.is_none());
+        press(&mut app, 'h');
+        assert_eq!(app.wt_hours, 3);
     }
 }

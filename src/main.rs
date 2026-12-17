@@ -5,6 +5,7 @@ mod blocks;
 mod caret;
 mod paths;
 mod prs;
+mod worktrees;
 mod render;
 mod commands;
 mod history;
@@ -75,7 +76,16 @@ fn watch(tx: mpsc::Sender<Msg>, wake: Arc<AtomicBool>) {
     let socket = paths::hive_socket();
     let mut layout_at: Option<Instant> = None;
     loop {
-        if tx.send(Msg::Seats(api::fetch_seats(&socket))).is_err() {
+        let (seats, brief) = match api::fetch_hive(&socket) {
+            Ok((seats, brief)) => (Ok(seats), Some(brief)),
+            Err(e) => (Err(e), None),
+        };
+        if tx.send(Msg::Seats(seats)).is_err() {
+            return;
+        }
+        if let Some(brief) = brief
+            && tx.send(Msg::WorktreeBrief(brief)).is_err()
+        {
             return;
         }
         if layout_at.is_none_or(|at| at.elapsed() >= LAYOUT_EVERY) {

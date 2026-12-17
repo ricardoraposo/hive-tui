@@ -4,6 +4,8 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+const ANSWER_WAIT: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Debug, Default)]
 pub struct Seat {
     pub name: String,
@@ -90,18 +92,27 @@ pub fn post(socket: &Path, path: &str, body: &Value) -> Result<Value, String> {
     request(socket, "POST", path, Some(body))
 }
 
+pub fn post_slow(socket: &Path, path: &str, body: &Value, wait: Duration) -> Result<Value, String> {
+    let payload = body.to_string();
+    exchange(socket, "POST", path, Some(("application/json", payload.as_bytes())), wait)
+}
+
+pub fn get_slow(socket: &Path, path: &str, wait: Duration) -> Result<Value, String> {
+    exchange(socket, "GET", path, None, wait)
+}
+
 pub fn post_bytes(socket: &Path, path: &str, bytes: &[u8]) -> Result<Value, String> {
-    exchange(socket, "POST", path, Some(("application/octet-stream", bytes)))
+    exchange(socket, "POST", path, Some(("application/octet-stream", bytes)), ANSWER_WAIT)
 }
 
 fn request(socket: &Path, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
     let payload = body.map(Value::to_string);
-    exchange(socket, method, path, payload.as_deref().map(|p| ("application/json", p.as_bytes())))
+    exchange(socket, method, path, payload.as_deref().map(|p| ("application/json", p.as_bytes())), ANSWER_WAIT)
 }
 
-fn exchange(socket: &Path, method: &str, path: &str, body: Option<(&str, &[u8])>) -> Result<Value, String> {
+fn exchange(socket: &Path, method: &str, path: &str, body: Option<(&str, &[u8])>, wait: Duration) -> Result<Value, String> {
     let mut stream = UnixStream::connect(socket).map_err(|e| format!("no hive answers on {}: {e}", socket.display()))?;
-    stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
+    stream.set_read_timeout(Some(wait)).ok();
     let extra = match body {
         Some((kind, bytes)) => format!("Content-Type: {kind}\r\nContent-Length: {}\r\n", bytes.len()),
         None => String::new(),
@@ -132,7 +143,12 @@ fn exchange(socket: &Path, method: &str, path: &str, body: Option<(&str, &[u8])>
 }
 
 pub fn fetch_seats(socket: &Path) -> Result<Vec<Seat>, String> {
+    fetch_hive(socket).map(|(seats, _)| seats)
+}
+
+pub fn fetch_hive(socket: &Path) -> Result<(Vec<Seat>, Option<crate::worktrees::Brief>), String> {
     let hive = get(socket, "/api/hive")?;
+    let brief = hive.get("worktrees").and_then(crate::worktrees::brief);
     let marks = hive.get("marks").cloned().unwrap_or(Value::Null);
     let seats = hive
         .get("sessions")
@@ -148,7 +164,7 @@ pub fn fetch_seats(socket: &Path) -> Result<Vec<Seat>, String> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(seats)
+    Ok((seats, brief))
 }
 
 pub fn fetch_accounts(socket: &Path) -> Result<Vec<(String, String)>, String> {

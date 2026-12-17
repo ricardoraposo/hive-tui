@@ -425,6 +425,29 @@ fn draw_body(f: &mut Frame, app: &mut App, area: Rect) {
             crate::prs::draw(f, top, app.prs.as_deref(), app.pr_at, &chat_of);
             draw_view_hints(f, app, hints, "j/k move · enter go to the chat that opened it · o open on GitHub · r check again · esc back to the chats");
         }
+        View::Worktrees => {
+            let question = app.wt_ask.as_ref().map(|ask| format!(" {}", crate::worktrees::question(ask, app.wt.as_ref())));
+            let rows = match &question {
+                Some(q) if q.width() > area.width as usize => 2,
+                _ => 1,
+            };
+            let [top, hints] = Layout::vertical([Constraint::Min(5), Constraint::Length(rows)]).areas(area);
+            crate::worktrees::draw(f, top, app.wt.as_ref(), &app.wt_pick, app.wt_busy.as_deref(), crate::history::now_ms());
+            match question {
+                Some(q) => {
+                    let asked = Paragraph::new(Line::styled(q, Style::default().fg(NEEDS).add_modifier(Modifier::BOLD))).wrap(ratatui::widgets::Wrap { trim: false });
+                    f.render_widget(asked, hints);
+                }
+                None => {
+                    let keys = Span::styled(format!(" {}", crate::worktrees::hints(app.wt.as_ref())), Style::default().fg(DIM));
+                    let line = match &app.status {
+                        Some((text, _, error)) => Line::from(vec![Span::styled(format!(" {text}  "), Style::default().fg(if *error { NEEDS } else { DONE })), keys]),
+                        None => Line::from(keys),
+                    };
+                    f.render_widget(Paragraph::new(line), hints);
+                }
+            }
+        }
     }
 }
 
@@ -462,7 +485,9 @@ fn draw_rail(f: &mut Frame, app: &mut App, area: Rect, mini: bool) {
     let panes = app.panes();
     let filtering = app.focus == Focus::Filter || !app.filter.is_empty();
     let pr_chip = app.prs.as_deref().filter(|_| !filtering).and_then(|list| crate::prs::chip(list, mini));
-    let foot_rows = if pr_chip.is_some() { 2 } else { 1 };
+    let wt_room = (area.width as usize).saturating_sub(1);
+    let wt_chip = app.wt_brief.as_ref().filter(|_| !filtering).and_then(|brief| crate::worktrees::chip(brief, mini, wt_room));
+    let foot_rows = 1 + u16::from(pr_chip.is_some()) + u16::from(wt_chip.is_some());
     let (list_area, foot) = if mini {
         let inner = Rect { width: area.width.saturating_sub(1), ..area };
         let [head, rule, list_area, foot] = Layout::vertical([
@@ -490,14 +515,12 @@ fn draw_rail(f: &mut Frame, app: &mut App, area: Rect, mini: bool) {
         let [list_area, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(foot_rows)]).areas(inner);
         (list_area, foot)
     };
-    let foot = match pr_chip {
-        Some(chip) => {
-            let [top, rest] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(foot);
-            f.render_widget(Paragraph::new(chip), top);
-            rest
-        }
-        None => foot,
-    };
+    let mut foot = foot;
+    for chip in [wt_chip, pr_chip].into_iter().flatten() {
+        let [top, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(foot);
+        f.render_widget(Paragraph::new(chip), top);
+        foot = rest;
+    }
     let width = list_area.width as usize;
     let mut lines: Vec<Line> = Vec::new();
     let mut selected_line = 0;
@@ -1473,6 +1496,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("!cmd  !!cmd", "run in the chat's folder (!! not kept)"),
         ("", ""),
         ("U  P", "usage and limits · providers"),
+        ("space g  :prs", "pull requests the hive watches"),
+        ("space w  :worktrees", "worktrees on this machine: s sweeps the idle ones, d deletes one"),
         ("r", "refresh now"),
         (":", "command line (:help, :new, :block 2, :model …)"),
         (":q  ZZ", "close"),
