@@ -6,6 +6,7 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("N", "new chat panel", "@new"),
     ("u", "usage and limits", "usage"),
     ("P", "providers", "providers"),
+    ("g", "pull requests", "prs"),
     ("q", "queue of this chat", "queue"),
     ("x", "close this chat", "close"),
     ("z", "full screen for this chat / back", "zoom"),

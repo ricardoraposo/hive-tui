@@ -418,6 +418,13 @@ fn draw_body(f: &mut Frame, app: &mut App, area: Rect) {
             crate::views::draw_providers(f, top, app.providers.as_ref(), app.provider_at, app.updating.as_deref());
             draw_view_hints(f, app, hints, "U usage · esc back to the chats");
         }
+        View::Prs => {
+            let [top, hints] = Layout::vertical([Constraint::Min(5), Constraint::Length(1)]).areas(area);
+            let seats = app.seats.clone();
+            let chat_of = move |name: &str| seats.iter().find(|s| s.name == name).map(|s| s.label().to_string());
+            crate::prs::draw(f, top, app.prs.as_deref(), app.pr_at, &chat_of);
+            draw_view_hints(f, app, hints, "j/k move · enter go to the chat that opened it · o open on GitHub · r check again · esc back to the chats");
+        }
     }
 }
 
@@ -453,13 +460,16 @@ fn draw_rail(f: &mut Frame, app: &mut App, area: Rect, mini: bool) {
     let needs = app.seats.iter().filter(|s| s.needs_you()).count();
     let working = app.seats.iter().filter(|s| !s.needs_you() && s.working()).count();
     let panes = app.panes();
+    let filtering = app.focus == Focus::Filter || !app.filter.is_empty();
+    let pr_chip = app.prs.as_deref().filter(|_| !filtering).and_then(|list| crate::prs::chip(list, mini));
+    let foot_rows = if pr_chip.is_some() { 2 } else { 1 };
     let (list_area, foot) = if mini {
         let inner = Rect { width: area.width.saturating_sub(1), ..area };
         let [head, rule, list_area, foot] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
-            Constraint::Length(1),
+            Constraint::Length(foot_rows),
         ])
         .areas(inner);
         f.render_widget(Paragraph::new(Line::from(mini_title(app, border, needs, working))), head);
@@ -477,8 +487,16 @@ fn draw_rail(f: &mut Frame, app: &mut App, area: Rect, mini: bool) {
         let inner = block.inner(area);
         f.render_widget(block, area);
         let inner = Rect { width: inner.width.saturating_sub(1), ..inner };
-        let [list_area, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+        let [list_area, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(foot_rows)]).areas(inner);
         (list_area, foot)
+    };
+    let foot = match pr_chip {
+        Some(chip) => {
+            let [top, rest] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(foot);
+            f.render_widget(Paragraph::new(chip), top);
+            rest
+        }
+        None => foot,
     };
     let width = list_area.width as usize;
     let mut lines: Vec<Line> = Vec::new();
@@ -956,6 +974,15 @@ fn draw_pane(f: &mut Frame, app: &mut App, name: &str, area: Rect) {
         Span::styled(render::clip(seat.label(), room.saturating_sub(2)), title_style),
         Span::raw(" "),
     ]);
+    let broken_prs = app.prs.as_deref().map(|list| crate::prs::broken_by_chat(list).get(name).copied().unwrap_or(0)).unwrap_or(0);
+    let title = if broken_prs > 0 {
+        let mut spans = title.spans;
+        let word = if broken_prs == 1 { "PR".to_string() } else { format!("{broken_prs} PRs") };
+        spans.push(Span::styled(format!("✗ {word} "), Style::default().fg(NEEDS)));
+        Line::from(spans)
+    } else {
+        title
+    };
     let mut block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::default().fg(border)).title(title);
     if let Some(pct) = app.context.get(name).and_then(|c| c.pct) {
         let color = if pct >= 85.0 { NEEDS } else if pct >= 60.0 { WORKING } else { DIM };

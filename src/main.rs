@@ -4,6 +4,7 @@ mod app;
 mod blocks;
 mod caret;
 mod paths;
+mod prs;
 mod render;
 mod commands;
 mod history;
@@ -36,6 +37,28 @@ use std::time::{Duration, Instant};
 const SEATS_EVERY: Duration = Duration::from_millis(1200);
 const LAYOUT_EVERY: Duration = Duration::from_secs(5);
 const LIMITS_EVERY: Duration = Duration::from_secs(120);
+const PRS_EVERY: Duration = Duration::from_secs(30);
+
+fn watch_prs(tx: mpsc::Sender<Msg>) {
+    let mut stamp: Option<String> = None;
+    loop {
+        let got = prs::fetch(stamp.as_deref());
+        if let Ok(Some((_, s))) = &got {
+            stamp = Some(s.clone());
+        }
+        let msg = match got {
+            Ok(Some((list, _))) => Some(Msg::Prs(Ok(list))),
+            Ok(None) => None,
+            Err(e) => Some(Msg::Prs(Err(e))),
+        };
+        if let Some(msg) = msg
+            && tx.send(msg).is_err()
+        {
+            return;
+        }
+        thread::sleep(PRS_EVERY);
+    }
+}
 
 fn watch(tx: mpsc::Sender<Msg>, wake: Arc<AtomicBool>) {
     let socket = paths::hive_socket();
@@ -101,6 +124,10 @@ fn main() {
         let wake = wake.clone();
         let tx = tx.clone();
         thread::spawn(move || watch(tx, wake));
+    }
+    {
+        let tx = tx.clone();
+        thread::spawn(move || watch_prs(tx));
     }
     let mut terminal = ratatui::init();
     let _ = execute!(stdout(), EnableBracketedPaste, EnableMouseCapture, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));

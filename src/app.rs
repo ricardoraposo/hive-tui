@@ -25,7 +25,7 @@ pub enum Focus {
     NewChat,
 }
 
-pub const COMMANDS: [(&str, &str); 26] = [
+pub const COMMANDS: [(&str, &str); 27] = [
     ("q", "close the hive tui (also :q! :qa :wq :x, or ZZ)"),
     ("new", "new chat panel: :new [prompt]"),
     ("history", "closed chats, to open again: :history [words]"),
@@ -34,6 +34,7 @@ pub const COMMANDS: [(&str, &str); 26] = [
     ("move", "move the chat in focus to a block: :move 2 · next · prev · new"),
     ("usage", "usage and limits"),
     ("providers", "providers"),
+    ("prs", "pull requests the hive watches"),
     ("chats", "back to the chats"),
     ("mode", "mid-turn messages: :mode smart | queue | steer"),
     ("model", "model of the chat in focus: :model sonnet"),
@@ -59,6 +60,7 @@ pub enum View {
     Chats,
     Usage,
     Providers,
+    Prs,
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +77,7 @@ pub enum Msg {
     Limits(serde_json::Value),
     Usage(Result<serde_json::Value, String>),
     Providers(Result<serde_json::Value, String>),
+    Prs(Result<Vec<crate::prs::Pr>, String>),
     Updated(Result<String, String>),
     Image(String, Result<image::DynamicImage, String>),
     Spawned(Result<String, String>),
@@ -178,6 +181,8 @@ pub struct App {
     pub usage: Option<serde_json::Value>,
     pub usage_at: Option<Instant>,
     pub providers: Option<serde_json::Value>,
+    pub prs: Option<Vec<crate::prs::Pr>>,
+    pub pr_at: usize,
     pub provider_at: usize,
     pub updating: Option<String>,
     pub armed_update: Option<Instant>,
@@ -271,6 +276,8 @@ impl App {
             usage: None,
             usage_at: None,
             providers: None,
+            prs: None,
+            pr_at: 0,
             provider_at: 0,
             updating: None,
             armed_update: None,
@@ -402,6 +409,12 @@ impl App {
             Msg::Usage(Err(e)) => self.say(format!("usage: {e}"), true),
             Msg::Providers(Ok(p)) => self.providers = Some(p),
             Msg::Providers(Err(e)) => self.say(format!("providers: {e}"), true),
+            Msg::Prs(Ok(list)) => {
+                self.pr_at = self.pr_at.min(list.len().saturating_sub(1));
+                self.prs = Some(list);
+            }
+            Msg::Prs(Err(e)) if self.view == View::Prs => self.say(format!("pull requests: {e}"), true),
+            Msg::Prs(Err(_)) => {}
             Msg::Updated(result) => {
                 self.updating = None;
                 match result {
@@ -1598,11 +1611,56 @@ impl App {
         match view {
             View::Usage if self.usage_at.is_none_or(|at| at.elapsed() > Duration::from_secs(300)) => self.fetch_usage(false),
             View::Providers => self.fetch_providers(false),
+            View::Prs => self.fetch_prs(),
             _ => {}
         }
     }
 
+    fn fetch_prs(&self) {
+        self.spawn_fetch(|| Msg::Prs(crate::prs::fetch(None).map(|got| got.map(|(list, _)| list).unwrap_or_default())));
+    }
+
+    fn picked_pr(&self) -> Option<crate::prs::Pr> {
+        self.prs.as_ref().and_then(|list| crate::prs::ordered(list).get(self.pr_at).cloned())
+    }
+
+    fn key_prs(&mut self, key: KeyEvent) -> bool {
+        let n = self.prs.as_ref().map(Vec::len).unwrap_or(0);
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down if n > 0 => self.pr_at = (self.pr_at + 1).min(n - 1),
+            KeyCode::Char('k') | KeyCode::Up => self.pr_at = self.pr_at.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => self.pr_at = 0,
+            KeyCode::Char('G') | KeyCode::End => self.pr_at = n.saturating_sub(1),
+            KeyCode::Char('r') => {
+                self.say("checking again", false);
+                self.fetch_prs();
+            }
+            KeyCode::Char('o') => {
+                if let Some(url) = self.picked_pr().map(|p| p.url).filter(|u| !u.is_empty()) {
+                    self.open_link(&url);
+                }
+            }
+            KeyCode::Enter => {
+                let Some(p) = self.picked_pr() else { return true };
+                if p.session.is_empty() {
+                    self.say("no chat opened this one · o opens it on GitHub", false);
+                } else if self.seat(&p.session).is_some() {
+                    self.view = View::Chats;
+                    self.focus = Focus::Chat;
+                    self.switch_to(Some(p.session.clone()));
+                } else {
+                    self.say("the chat that opened it is closed · o opens it on GitHub", false);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn key_view(&mut self, key: KeyEvent) {
+        if self.view == View::Prs && self.key_prs(key) {
+            return;
+        }
         match key.code {
             KeyCode::Esc => self.view = View::Chats,
             KeyCode::Char('U') => self.open_view(View::Usage),
@@ -2613,6 +2671,7 @@ impl App {
             }
             "usage" => self.open_view(View::Usage),
             "providers" => self.open_view(View::Providers),
+            "prs" | "pr" | "pulls" => self.open_view(View::Prs),
             "chats" => self.view = View::Chats,
             "mode" => match arg.as_str() {
                 "smart" | "auto" | "queue" | "steer" => {
